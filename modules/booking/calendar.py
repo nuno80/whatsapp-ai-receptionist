@@ -3,7 +3,6 @@ import base64
 import json
 import logging
 import os
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 import pytz
@@ -175,27 +174,8 @@ class CalendarClient:
         self, checkin_date: date = None, checkout_date: date = None,
         guest_name: str = "", guest_phone: str = "", guests_count: int = 1,
         total_price: int = 0, language: str = "en", payment_state: str = "pending",
-        request_id: str = "", color_id: str = "10", **kwargs
+        request_id: str = "", color_id: str = "10"
     ) -> str:
-        # Fallback to old params for testing backward compat in main until fully refactored
-        if 'slot' in kwargs:
-            from dataclasses import dataclass
-            
-            @dataclass
-            class _Slot:
-                date: date
-                start_time: time
-                location: str
-
-            slot = kwargs.pop('slot')
-            checkin_date = slot.date
-            checkout_date = slot.date + timedelta(days=1)
-            # Recursively call standard interface
-            return self.create_event(
-                checkin_date=checkin_date, checkout_date=checkout_date,
-                guest_name=kwargs.get('user_name', ''), guest_phone=kwargs.get('user_phone', ''),
-                guests_count=1, total_price=kwargs.get('price', 0), language="en", payment_state="pending", request_id="compat"
-            )
         start_time = time(15, 0)
         end_time = time(10, 0)
 

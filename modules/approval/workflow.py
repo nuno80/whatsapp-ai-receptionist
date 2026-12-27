@@ -160,12 +160,6 @@ async def handle_approval_message(redis_client: redis.Redis, config: dict, whats
             
             if action == "OK":
                 total = req_data.get("total", 0)
-                payment_state = "paid"
-                payment_mode = config.get("payments", {}).get("mode", "full_on_site")
-                
-                if config.get("modules", {}).get("payments") and payment_mode != "full_on_site":
-                    payment_state = "pending"
-
                 event_id = req_data.get("event_id")
                 if event_id:
                     # Yellow → Green (event already created at request time)
@@ -180,33 +174,12 @@ async def handle_approval_message(redis_client: redis.Redis, config: dict, whats
                         guests_count=req_data.get("guests", 1),
                         total_price=total,
                         language=req_data.get("lang", "it"),
-                        payment_state=payment_state,
+                        payment_state="paid",
                         request_id=req_id
                     )
-                
+
                 if guest_phone:
-                    if payment_state == "pending":
-                        amount_eur = total
-                        if payment_mode == "deposit":
-                            pct = config.get("payments", {}).get("deposit_percentage", 50)
-                            amount_eur = total * (pct / 100)
-                            
-                        from modules.payments.stripe_client import StripeClient
-                        stripe_client = StripeClient()
-                        link = stripe_client.create_payment_link(
-                            amount_eur=amount_eur,
-                            description=f"Soggiorno B&B - {req_data.get('guest_name', 'Ospite')}",
-                            reference=event_id
-                        )
-                        
-                        if payment_mode == "deposit":
-                            msg = f"Richiesta confermata! Per bloccare definitivamente le date, è richiesto un anticipo di €{amount_eur:.2f}. Clicca qui per pagare: {link}"
-                        else:
-                            msg = f"Richiesta confermata! Per completare la prenotazione, effettua il pagamento di €{amount_eur:.2f}. Clicca qui: {link}"
-                            
-                        await whatsapp_client.send_text(to=guest_phone, text=msg)
-                    else:
-                        await whatsapp_client.send_text(to=guest_phone, text="Richiesta confermata! Confermata")
+                    await whatsapp_client.send_text(to=guest_phone, text="Richiesta confermata! Confermata")
             else:
                 # Reject: remove the pending yellow event
                 event_id = req_data.get("event_id")

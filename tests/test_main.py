@@ -143,8 +143,8 @@ def test_booking_intent_creates_approval_request(mocker, bypass_webhook_verifica
     req_data = mock_create_req.call_args[0][3]  # 4th positional arg = data dict
     assert req_data["event_id"] == "evt_yellow_123"
     
-    # Guest is notified
-    assert mock_send.called
+    # Guest is notified exactly once (no double send)
+    mock_send.assert_called_once_with("393331234567", "Attendi conferma.")
 
 def test_cancellation_intent_creates_approval_request(mocker, bypass_webhook_verification, mock_redis_env):
     """When a guest confirms cancellation, it creates an approval request and doesn't auto-delete."""
@@ -367,4 +367,193 @@ def test_repeated_booking_preview_promotes_to_requested(mocker, bypass_webhook_v
     assert resp2.status_code == 200
     mock_create_req.assert_called_once()  # Approval workflow triggered!
     mock_calendar.create_event.assert_called_once()  # Yellow event created on calendar!
+
+
+# --- Security & hardening tests (W2-03) ---
+
+@pytest.mark.parametrize("method,path", [
+    ("get", "/debug/state"),
+    ("get", "/debug/reset"),
+    ("post", "/payments/webhook"),
+    ("post", "/internal/sync-ota"),
+])
+def test_removed_endpoints_return_404(method, path):
+    resp = getattr(client, method)(path)
+    assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("path,payload", [
+    ("/internal/send-reminders", None),
+    ("/internal/reset-guest", {"phone": "393331234567"}),
+])
+@pytest.mark.parametrize("server_secret,header_secret", [
+    ("", ""),
+    ("", "anything"),
+    ("topsecret", ""),
+    ("topsecret", "top"),
+    ("topsecret", "wrongsecret"),
+])
+def test_internal_endpoints_fail_closed_with_403(mocker, path, payload, server_secret, header_secret):
+    mocker.patch("core.main.INTERNAL_SECRET", server_secret)
+    headers = {"X-Internal-Secret": header_secret} if header_secret else {}
+    resp = client.post(path, json=payload, headers=headers)
+    assert resp.status_code == 403
+
+
+def test_internal_endpoints_accept_exact_secret(mocker):
+    mocker.patch("core.main.INTERNAL_SECRET", "exact-secret-123")
+    mocker.patch("core.main._get_pending_payment_redis", return_value=None)
+    resp = client.post(
+        "/internal/reset-guest",
+        json={"phone": "393331234567"},
+        headers={"X-Internal-Secret": "exact-secret-123"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["phone"] == "393331234567"
+
+
+def _post_message_from(phone: str, text: str):
+    body = json.dumps({"entry": [{"changes": [{"value": {"messages": [
+        {"from": phone, "type": "text", "text": {"body": text}}
+    ]}}]}]}).encode()
+    sig = "sha256=" + hmac.new(b"appsecret", body, hashlib.sha256).hexdigest()
+    return TestClient(app).post(
+        "/webhook",
+        content=body,
+        headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+    )
+
+
+def test_whatsapp_reset_blocked_for_non_approver(mocker, bypass_webhook_verification):
+    """A non-approver sending RESET must NOT delete Redis keys or calendar events."""
+    mocker.patch("core.main.CONFIG", _preview_config())
+    guest_phone = "393331234567"
+    store = {
+        f"history:{guest_phone}": "[]",
+        "range_lock:2027-04-01:2027-04-03": guest_phone,
+        "approval:req1": json.dumps({"guest_phone": guest_phone, "type": "create"}),
+        f"pending_modification:{guest_phone}": "{}",
+        f"pending_cancellation:{guest_phone}": "[]",
+        f"pending_preview:{guest_phone}": "{}",
+        f"guest_lang:{guest_phone}": "it",
+    }
+    mock_redis = mocker.MagicMock()
+    mock_redis.get.side_effect = lambda k: store.get(k)
+    mock_redis.keys.side_effect = lambda pattern: [
+        k for k in list(store.keys()) if k.startswith(pattern.rstrip("*"))
+    ]
+    mock_redis.delete.side_effect = lambda k: 1 if store.pop(k, None) is not None else 0
+    mocker.patch("core.main._get_pending_payment_redis", return_value=mock_redis)
+
+    mock_cal = mocker.MagicMock()
+    mocker.patch("core.main._get_calendar_client", return_value=mock_cal)
+    mocker.patch("core.main._get_free_ranges", return_value=[])
+    mocker.patch("core.main.get_ai_response", return_value="Come posso aiutarti?")
+    mocker.patch("core.main._acquire_message_lock", return_value=True)
+    mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    resp = _post_message_from(guest_phone, "RESET")
+    assert resp.status_code == 200
+
+    # All Redis state keys and calendar events remain intact
+    assert f"history:{guest_phone}" in store
+    assert "range_lock:2027-04-01:2027-04-03" in store
+    assert "approval:req1" in store
+    assert f"pending_modification:{guest_phone}" in store
+    assert f"pending_cancellation:{guest_phone}" in store
+    assert f"pending_preview:{guest_phone}" in store
+    assert f"guest_lang:{guest_phone}" in store
+    mock_cal.delete_event.assert_not_called()
+    # Must not reply with system reset message
+    for call in mock_send.call_args_list:
+        assert "[SYSTEM]" not in str(call)
+
+
+def test_whatsapp_reset_by_approver_scoped_to_requester_only(mocker, bypass_webhook_verification):
+    """An approver sending RESET cleans only their own state and NEVER other guests' approvals or locks."""
+    mocker.patch("core.main.CONFIG", _preview_config())
+    approver_phone = "393000000001"
+    other_guest = "393999999999"
+
+    store = {
+        f"history:{approver_phone}": "[]",
+        f"history:{other_guest}": "[]",
+        "range_lock:2027-04-01:2027-04-03": approver_phone,
+        "range_lock:2027-05-01:2027-05-03": other_guest,
+        "range_lock:2027-06-01:2027-06-03": "1",
+        "approval:mine": json.dumps({"guest_phone": approver_phone, "type": "create"}),
+        "approval:other": json.dumps({"guest_phone": other_guest, "type": "create"}),
+        "approval:claim:other": "Anna",
+        f"pending_modification:{approver_phone}": "{}",
+        f"pending_cancellation:{approver_phone}": "[]",
+        f"pending_preview:{approver_phone}": "{}",
+        f"guest_lang:{approver_phone}": "it",
+    }
+
+    mock_redis = mocker.MagicMock()
+    mock_redis.get.side_effect = lambda k: store.get(k)
+    mock_redis.keys.side_effect = lambda pattern: [
+        k for k in list(store.keys()) if k.startswith(pattern.rstrip("*"))
+    ]
+    mock_redis.ttl.return_value = -1
+    mock_redis.delete.side_effect = lambda k: 1 if store.pop(k, None) is not None else 0
+    mocker.patch("core.main._get_pending_payment_redis", return_value=mock_redis)
+
+    mock_cal = mocker.MagicMock()
+    mock_cal.find_upcoming_events_by_phone.return_value = [{"id": "ev_approver"}]
+    mocker.patch("core.main._get_calendar_client", return_value=mock_cal)
+    mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+
+    resp = _post_message_from(approver_phone, "RESET")
+    assert resp.status_code == 200
+
+    # Approver's own state is cleaned
+    assert f"history:{approver_phone}" not in store
+    assert "range_lock:2027-04-01:2027-04-03" not in store
+    assert "approval:mine" not in store
+    assert f"pending_modification:{approver_phone}" not in store
+    assert f"pending_cancellation:{approver_phone}" not in store
+    assert f"pending_preview:{approver_phone}" not in store
+    assert f"guest_lang:{approver_phone}" not in store
+    mock_cal.find_upcoming_events_by_phone.assert_called_once_with(approver_phone)
+    mock_cal.delete_event.assert_called_once_with("ev_approver")
+    mock_send.assert_called_once()
+
+    # Other guests' approvals, claims, history, and unrelated locks are untouched
+    assert f"history:{other_guest}" in store
+    assert "range_lock:2027-05-01:2027-05-03" in store
+    assert "range_lock:2027-06-01:2027-06-03" in store
+    assert "approval:other" in store
+    assert "approval:claim:other" in store
+
+
+def test_booking_requested_writes_history_once(mocker, bypass_webhook_verification, mock_redis_env):
+    """_handle_booking_requested must record assistant message in HISTORY only once."""
+    from core.history import InMemoryHistory
+
+    fresh_history = InMemoryHistory()
+    mocker.patch("core.main.HISTORY", fresh_history)
+    mocker.patch("core.main.CONFIG", _preview_config())
+
+    mock_cal = mocker.MagicMock()
+    mock_cal.is_range_available.return_value = True
+    mock_cal.has_pending_lock.return_value = False
+    mock_cal.create_event.return_value = "evt_1"
+    mocker.patch("core.main._get_calendar_client", return_value=mock_cal)
+    mocker.patch("core.main._get_free_ranges", return_value=[])
+    mock_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    mocker.patch("modules.approval.workflow.create_request", new_callable=mocker.AsyncMock, return_value="abcd")
+    mocker.patch("core.main.get_ai_response", return_value=(
+        'Richiesta inviata! {"intent": "booking_requested", '
+        '"checkin": "2027-03-16", "checkout": "2027-03-18", "guests": 2, "user_name": "Jane", "lang": "it"}'
+    ))
+    mocker.patch("core.main._acquire_message_lock", return_value=True)
+
+    resp = _post_message("Confermo")
+    assert resp.status_code == 200
+
+    mock_send.assert_called_once_with("393331234567", "Richiesta inviata!")
+    assistant_msgs = [m for m in fresh_history.get("393331234567") if m["role"] == "assistant"]
+    assert assistant_msgs == [{"role": "assistant", "content": "Richiesta inviata!"}]
+
 
