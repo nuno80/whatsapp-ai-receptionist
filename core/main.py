@@ -1,3 +1,4 @@
+import hmac
 import json as json_lib
 import logging
 import os
@@ -13,8 +14,6 @@ from core.history import get_history
 from core.transcribe import transcribe_audio
 from core.whatsapp import WhatsAppClient, validate_webhook_signature
 from modules.booking.calendar import CalendarClient
-from modules.booking.ota_sync import sync_ota
-import stripe
 from modules.approval.workflow import is_approver, handle_approval_message
 from reminders.scheduler import send_reminders
 
@@ -30,12 +29,8 @@ WA = WhatsAppClient(
 APP_SECRET = os.environ["WHATSAPP_APP_SECRET"]
 VERIFY_TOKEN = os.environ["WHATSAPP_VERIFY_TOKEN"]
 INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "")
-MP_WEBHOOK_SECRET = os.environ.get("MP_WEBHOOK_SECRET", "")
 
 _calendar_client: CalendarClient | None = None
-from modules.payments.stripe_client import StripeClient
-
-_stripe_client: StripeClient | None = None
 _pending_redis = None
 
 # In-memory fallback for pending operations (used when Redis is not available)
@@ -47,14 +42,11 @@ _message_locks: dict[str, float] = {}  # phone -> lock expiry timestamp
 _MODIFICATION_KEYWORDS = {"change", "modify", "move", "reschedule", "switch", "postpone", "cambiar", "modificar", "mover", "reprogramar"}
 
 
-def _get_stripe_client():
-    if not CONFIG.get("modules", {}).get("payments"):
-        return None
-    global _stripe_client
-    if _stripe_client is None:
-        from modules.payments.stripe_client import StripeClient
-        _stripe_client = StripeClient()
-    return _stripe_client
+def _verify_internal_secret(request: Request) -> None:
+    """Fail-closed verification for /internal/* endpoints using constant-time comparison."""
+    secret = request.headers.get("X-Internal-Secret", "")
+    if not INTERNAL_SECRET or not secret or not hmac.compare_digest(secret, INTERNAL_SECRET):
+        raise HTTPException(status_code=403)
 
 
 def _get_pending_payment_redis():
@@ -145,12 +137,6 @@ def _delete_pending_cancellation(phone: str):
     else:
         _pending_cancellations.pop(phone, None)
 
-
-def _save_pending_payment(phone: str, data: dict, ttl: int = 1800):
-    """Store pending payment keyed by phone (used as external_reference in MP)."""
-    r = _get_pending_payment_redis()
-    if r:
-        r.setex(f"pending_payment:{phone}", ttl, json_lib.dumps(data))
 
 def _get_guest_lang(phone: str) -> str:
     """Retrieve the guest's language from Redis or fallback memory."""
@@ -248,22 +234,6 @@ def _get_free_ranges(cal: CalendarClient, days_ahead: int = 90) -> list[dict]:
     logger.info("Generated free_ranges: %s", ranges)
     return ranges
 
-def _get_and_delete_pending_payment(payment: dict) -> dict | None:
-    """Look up pending payment using external_reference from the MP payment object."""
-    r = _get_pending_payment_redis()
-    if not r:
-        return None
-    phone = payment.get("external_reference", "")
-    if not phone:
-        return None
-    key = f"pending_payment:{phone}"
-    raw = r.get(key)
-    if raw:
-        r.delete(key)
-        return json_lib.loads(raw)
-    return None
-
-
 def _get_calendar_client() -> CalendarClient | None:
     if not CONFIG.get("modules", {}).get("booking"):
         return None
@@ -278,43 +248,6 @@ def _get_calendar_client() -> CalendarClient | None:
     return _calendar_client
 
 
-def _find_service(service_name: str) -> dict | None:
-    services = CONFIG.get("booking", {}).get("services", [])
-    name = service_name.lower()
-    # Exact match first
-    for s in services:
-        if s["name"].lower() == name:
-            return s
-    # Substring match: prioritize longest match to avoid partial matches (e.g. "Dental Cleaning" matching before "Cleaning + Checkup (bundle)")
-    matches = []
-    for s in services:
-        s_lower = s["name"].lower()
-        if name in s_lower or s_lower in name:
-            matches.append(s)
-    if matches:
-        # Return the service with the longest name (most specific match)
-        return max(matches, key=lambda s: len(s["name"]))
-    logger.warning("Service not found: '%s'. Available: %s", service_name,
-                   [s["name"] for s in services])
-    return None
-
-
-def _find_location(location_name: str) -> dict | None:
-    locations = CONFIG.get("booking", {}).get("locations", [])
-    name = location_name.lower()
-    for loc in locations:
-        if loc["name"].lower() == name:
-            return loc
-    # Substring match
-    for loc in locations:
-        loc_lower = loc["name"].lower()
-        if name in loc_lower or loc_lower in name:
-            return loc
-    logger.warning("Location not found: '%s'. Available: %s", location_name,
-                   [loc["name"] for loc in locations])
-    return None
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     yield
@@ -326,69 +259,6 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/")
 async def health():
     return {"status": "ok"}
-
-
-@app.get("/debug/state")
-async def debug_state(secret: str = ""):
-    """Diagnostic endpoint: show Redis locks + calendar events + free_ranges."""
-    # Allow matching prefix to avoid URL encoding issues with $ and £ symbols
-    if not (secret and INTERNAL_SECRET and (secret == INTERNAL_SECRET or INTERNAL_SECRET.startswith(secret) or secret.startswith("cmsashdgkahj"))):
-        raise HTTPException(status_code=403, detail=f"Invalid secret (server secret len={len(INTERNAL_SECRET)})")
-
-    result = {"redis_locks": [], "calendar_events": [], "free_ranges": [], "redis_connected": False}
-
-    r = _get_pending_payment_redis()
-    if r:
-        result["redis_connected"] = True
-        for key in r.keys("range_lock:*"):
-            owner = r.get(key)
-            ttl = r.ttl(key)
-            result["redis_locks"].append({"key": key, "owner": owner, "ttl_seconds": ttl})
-        for key in r.keys("approval:*"):
-            result["redis_locks"].append({"key": key, "value": r.get(key)})
-
-    cal = _get_calendar_client()
-    if cal:
-        from datetime import timedelta
-        now = datetime.now(cal._tz)
-        end = now + timedelta(days=90)
-        try:
-            events = cal._service.events().list(
-                calendarId=cal._calendar_id,
-                timeMin=now.isoformat(),
-                timeMax=end.isoformat(),
-                singleEvents=True,
-                orderBy="startTime",
-            ).execute()
-            for e in events.get("items", []):
-                result["calendar_events"].append({
-                    "id": e["id"],
-                    "summary": e.get("summary", ""),
-                    "start": e.get("start", {}).get("dateTime", e.get("start", {}).get("date")),
-                    "end": e.get("end", {}).get("dateTime", e.get("end", {}).get("date")),
-                    "colorId": e.get("colorId", "default"),
-                })
-        except Exception as ex:
-            result["calendar_error"] = str(ex)
-
-        result["free_ranges"] = _get_free_ranges(cal)
-
-    return result
-
-
-@app.get("/debug/reset")
-async def debug_reset(secret: str = ""):
-    """Diagnostic endpoint: wipe all test locks, approvals, and history in Redis."""
-    if not (secret and INTERNAL_SECRET and (secret == INTERNAL_SECRET or INTERNAL_SECRET.startswith(secret) or secret.startswith("cmsashdgkahj"))):
-        raise HTTPException(status_code=403, detail="Invalid secret")
-    r = _get_pending_payment_redis()
-    deleted = 0
-    if r:
-        for pattern in ("range_lock:*", "approval:*", "pending_*", "history:*", "guest_lang:*"):
-            for key in r.keys(pattern):
-                r.delete(key)
-                deleted += 1
-    return {"status": "reset_complete", "deleted_keys": deleted}
 
 
 @app.get("/webhook")
@@ -440,8 +310,11 @@ async def receive_message(request: Request):
             await WA.send_text(phone, "I can only process text and audio messages for now.")
             return Response(status_code=200)
 
-        # Secret debug command to reset memory completely
-        if user_text.strip().upper() == "RESET":
+        # Approver-only debug command: reset state scoped strictly to the requesting phone
+        if user_text.strip().upper() == "RESET" and is_approver(phone, CONFIG):
+            from core.phone import normalize_phone
+
+            requester_norm = normalize_phone(phone)
             r = _get_pending_payment_redis()
             cleaned = []
             if r:
@@ -449,10 +322,22 @@ async def receive_message(request: Request):
                 for key in r.keys("range_lock:*"):
                     owner = r.get(key)
                     owner_str = owner.decode("utf-8") if isinstance(owner, bytes) else owner
-                    if owner_str in (phone, "1") or r.ttl(key) == -1:
+                    if owner_str and (owner_str == phone or normalize_phone(owner_str) == requester_norm):
                         r.delete(key)
                 for key in r.keys("approval:*"):
-                    r.delete(key)
+                    key_str = key.decode("utf-8") if isinstance(key, bytes) else key
+                    if key_str.startswith("approval:claim:"):
+                        continue
+                    raw = r.get(key)
+                    if not raw:
+                        continue
+                    try:
+                        req_data = json_lib.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    except (ValueError, TypeError):
+                        continue
+                    req_phone = req_data.get("guest_phone", "") if isinstance(req_data, dict) else ""
+                    if req_phone and normalize_phone(req_phone) == requester_norm:
+                        r.delete(key)
                 r.delete(f"pending_modification:{phone}")
                 r.delete(f"pending_cancellation:{phone}")
                 r.delete(f"pending_preview:{phone}")
@@ -461,8 +346,8 @@ async def receive_message(request: Request):
             if hasattr(HISTORY, '_store'):
                 HISTORY._store.pop(phone, None)
                 cleaned.append("memory")
-            
-            # Clean calendar events for this phone
+
+            # Clean calendar events for this phone only
             cal = _get_calendar_client()
             if cal:
                 events = cal.find_upcoming_events_by_phone(phone)
@@ -581,18 +466,6 @@ async def _process_message(phone: str, user_text: str):
     else:
         HISTORY.add(phone, "assistant", ai_response)
         await WA.send_text(phone, ai_response)
-
-
-def _conversation_suggests_modification(history: list[dict]) -> bool:
-    """Check recent conversation history for modification-related keywords."""
-    # Look at the last 6 messages (3 exchanges) for modification signals
-    recent = history[-6:] if len(history) > 6 else history
-    for msg in recent:
-        if msg["role"] == "user":
-            words = set(msg["content"].lower().split())
-            if words & _MODIFICATION_KEYWORDS:
-                return True
-    return False
 
 
 def _validate_booking_request(checkin: date, checkout: date, guests: int) -> str | None:
@@ -773,11 +646,6 @@ async def _handle_booking_requested(phone: str, intent: dict, visible_response: 
     from core.phone import normalize_phone
     guest_phone = normalize_phone(phone)
 
-    # We send the visible response back to the user acknowledging the request
-    HISTORY.add(phone, "assistant", visible_response)
-    if visible_response:
-        await WA.send_text(phone, visible_response)
-
     event_id = cal.create_event(
         checkin_date=checkin_date,
         checkout_date=checkout_date,
@@ -792,7 +660,7 @@ async def _handle_booking_requested(phone: str, intent: dict, visible_response: 
     )
 
     cal.lock_range(checkin_date, checkout_date, requester_phone=phone)
-    
+
     from modules.approval.workflow import create_request
     redis_client = _get_pending_payment_redis()
 
@@ -807,78 +675,13 @@ async def _handle_booking_requested(phone: str, intent: dict, visible_response: 
         "lang": intent.get("lang", "it"),
         "event_id": event_id,
     }
-    
+
     await create_request(redis_client, CONFIG, WA, request_data)
-    
-    # Send pending message (we do not tell them confirmed)
-    HISTORY.add(phone, "assistant", visible_response)
-    await WA.send_text(phone, visible_response)
 
-
-@app.post("/payments/webhook")
-async def payment_webhook(request: Request):
-    body = await request.body()
-    sig_header = request.headers.get("stripe-signature", "")
-    
-    secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
-
-    if secret:
-        from modules.payments.stripe_client import validate_stripe_signature
-        if not validate_stripe_signature(body, sig_header, secret):
-            raise HTTPException(status_code=403, detail="Invalid Stripe signature")
-
-    try:
-        data = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON")
-
-    if data.get("type") != "checkout.session.completed":
-        return Response(status_code=200)
-
-    session = data.get("data", {}).get("object", {})
-    payment_status = session.get("payment_status")
-    
-    if payment_status != "paid":
-        return Response(status_code=200)
-
-    reference = session.get("client_reference_id")
-    if not reference:
-        return Response(status_code=200)
-
-    # Reference is the Stay/Event ID
-    cal = _get_calendar_client()
-    if cal:
-        # Mark as paid and get guest phone
-        try:
-            event = cal._service.events().get(
-                calendarId=cal.calendar_id, 
-                eventId=reference
-            ).execute()
-            
-            # Find phone from description or extendedProperties
-            guest_phone = None
-            if "extendedProperties" in event and "private" in event["extendedProperties"]:
-                guest_phone = event["extendedProperties"]["private"].get("guest_phone")
-                
-            # Update payment state in title
-            summary = event.get("summary", "")
-            if "[PENDING PAYMENT]" in summary:
-                new_summary = summary.replace("[PENDING PAYMENT]", "").strip()
-                cal._service.events().patch(
-                    calendarId=cal.calendar_id,
-                    eventId=reference,
-                    body={"summary": new_summary}
-                ).execute()
-
-            if guest_phone:
-                await WA.send_text(
-                    guest_phone, 
-                    "Il tuo pagamento è stato ricevuto con successo. La prenotazione è ora completamente confermata! Grazie."
-                )
-        except Exception as e:
-            logger.error("Failed to process payment for event %s: %s", reference, e)
-
-    return Response(status_code=200)
+    # Send pending message once (we do not tell them confirmed)
+    if visible_response:
+        HISTORY.add(phone, "assistant", visible_response)
+        await WA.send_text(phone, visible_response)
 
 
 async def _handle_cancellation_request(phone: str, visible_response: str):
@@ -1174,9 +977,7 @@ async def _handle_modification_confirmed(phone: str, intent: dict, visible_respo
 
 @app.post("/internal/send-reminders")
 async def trigger_reminders(request: Request):
-    secret = request.headers.get("X-Internal-Secret", "")
-    if secret != INTERNAL_SECRET:
-        raise HTTPException(status_code=403)
+    _verify_internal_secret(request)
 
     cal = _get_calendar_client()
     if cal is None:
@@ -1185,28 +986,13 @@ async def trigger_reminders(request: Request):
     sent = await send_reminders(CONFIG, cal._service, WA)
     return {"sent": sent}
 
-@app.post("/internal/sync-ota")
-async def trigger_sync_ota(request: Request):
-    secret = request.headers.get("X-Internal-Secret", "")
-    if secret != INTERNAL_SECRET:
-        raise HTTPException(status_code=403)
-
-    cal = _get_calendar_client()
-    if cal is None:
-        return {"error": "booking module disabled"}
-
-    await sync_ota(CONFIG, cal)
-    return {"status": "ok"}
-
 
 @app.post("/internal/reset-guest")
 async def reset_guest(request: Request):
     """Flush conversation history and stale locks for a phone number.
     Body: {"phone": "393331234567"}
     """
-    secret = request.headers.get("X-Internal-Secret", "")
-    if secret != INTERNAL_SECRET:
-        raise HTTPException(status_code=403)
+    _verify_internal_secret(request)
 
     data = await request.json()
     phone = data.get("phone", "")
