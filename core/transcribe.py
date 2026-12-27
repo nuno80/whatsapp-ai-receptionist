@@ -16,8 +16,8 @@ def _get_client() -> openai.OpenAI:
     return _client
 
 
-def transcribe_audio(audio_bytes: bytes, mime_type: str = "audio/ogg", lang: str = "it") -> str:
-    """Transcribe audio bytes using OpenAI Whisper."""
+def transcribe_audio(audio_bytes: bytes, mime_type: str = "audio/ogg", lang: str | None = None) -> str:
+    """Transcribe audio bytes using OpenAI Whisper (auto-detects language when lang is None)."""
     ext_map = {
         "audio/ogg": "ogg",
         "audio/ogg; codecs=opus": "ogg",
@@ -30,13 +30,9 @@ def transcribe_audio(audio_bytes: bytes, mime_type: str = "audio/ogg", lang: str
     file.name = f"audio.{ext}"
 
     client = _get_client()
-    
-    # We pass the guest's language explicitly to guide Whisper
-    # If the guest switches language, Whisper can still auto-detect if the audio is obviously different,
-    # but providing the hint is usually better, with fallback to "it"
-    transcript = client.audio.transcriptions.create(
-        model="whisper-1",
-        file=file,
-        language=lang,
-    )
+    kwargs = {"model": "whisper-1", "file": file}
+    if lang:
+        kwargs["language"] = lang
+
+    transcript = client.audio.transcriptions.create(**kwargs)
     return transcript.text

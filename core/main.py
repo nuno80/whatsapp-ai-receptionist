@@ -2,19 +2,28 @@ import hmac
 import json as json_lib
 import logging
 import os
+import re
+import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime, time as dt_time
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from config.loader import load_config
-from core.ai import extract_intent, get_ai_response, load_knowledge
-from core.history import get_history
+from core.ai import detect_language, extract_intent, get_ai_response, load_knowledge
+from core.bnb_api import (
+    BnbApiClient,
+    BnbApiError,
+    SUPPORTED_LANGS,
+    compute_free_ranges,
+    format_date_long,
+    format_eur,
+    normalize_lang,
+)
+from core.history import get_history, get_redis_client
+from core.phone import normalize_phone
 from core.transcribe import transcribe_audio
 from core.whatsapp import WhatsAppClient, validate_webhook_signature
-from modules.booking.calendar import CalendarClient
-from modules.approval.workflow import is_approver, handle_approval_message
 from reminders.scheduler import send_reminders
 
 logger = logging.getLogger(__name__)
@@ -30,16 +39,35 @@ APP_SECRET = os.environ["WHATSAPP_APP_SECRET"]
 VERIFY_TOKEN = os.environ["WHATSAPP_VERIFY_TOKEN"]
 INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "")
 
-_calendar_client: CalendarClient | None = None
-_pending_redis = None
+_bnb_api: BnbApiClient | None = None
 
-# In-memory fallback for pending operations (used when Redis is not available)
-_pending_modifications: dict[str, dict] = {}
-_pending_cancellations: dict[str, list[dict]] = {}
-_message_locks: dict[str, float] = {}  # phone -> lock expiry timestamp
+# In-memory fallbacks used only when Redis is unavailable (local dev / unit tests)
+_message_locks: dict[str, float] = {}
+_guest_langs: dict[str, str] = {}
+_pending_previews: dict[str, dict] = {}
 
-# Keywords that indicate the user wants to modify an existing booking
-_MODIFICATION_KEYWORDS = {"change", "modify", "move", "reschedule", "switch", "postpone", "cambiar", "modificar", "mover", "reprogramar"}
+
+def _get_redis():
+    return get_redis_client()
+
+
+def _get_bnb_api() -> BnbApiClient:
+    global _bnb_api
+    if _bnb_api is None:
+        _bnb_api = BnbApiClient(
+            base_url=os.environ.get("BNB_API_URL", ""),
+            internal_secret=INTERNAL_SECRET or os.environ.get("INTERNAL_SECRET", ""),
+        )
+    return _bnb_api
+
+
+def _get_hosts(config: dict) -> list[dict]:
+    return config.get("hosts") or config.get("authorized_approvers") or []
+
+
+def _is_host(phone: str, config: dict) -> bool:
+    norm = normalize_phone(phone)
+    return any(normalize_phone(h.get("phone", "")) == norm for h in _get_hosts(config))
 
 
 def _verify_internal_secret(request: Request) -> None:
@@ -49,203 +77,337 @@ def _verify_internal_secret(request: Request) -> None:
         raise HTTPException(status_code=403)
 
 
-def _get_pending_payment_redis():
-    global _pending_redis
-    if _pending_redis is None:
-        redis_url = os.environ.get("REDIS_URL")
-        if redis_url:
-            import redis
-            _pending_redis = redis.from_url(redis_url, decode_responses=True)
-    return _pending_redis
-
-
 def _acquire_message_lock(phone: str, ttl: int = 15) -> bool:
-    """Try to acquire a processing lock for this phone. Returns True if acquired."""
-    r = _get_pending_payment_redis()
+    r = _get_redis()
     if r:
-        key = f"msg_lock:{phone}"
-        return bool(r.set(key, "1", nx=True, ex=ttl))
-    # In-memory fallback
-    import time
+        return bool(r.set(f"msg_lock:{phone}", "1", nx=True, ex=ttl))
     now = time.time()
-    expiry = _message_locks.get(phone, 0)
-    if now < expiry:
-        return False  # Lock still held
+    if now < _message_locks.get(phone, 0):
+        return False
     _message_locks[phone] = now + ttl
     return True
 
 
-def _release_message_lock(phone: str):
-    r = _get_pending_payment_redis()
+def _release_message_lock(phone: str) -> None:
+    r = _get_redis()
     if r:
         r.delete(f"msg_lock:{phone}")
     else:
         _message_locks.pop(phone, None)
 
 
-def _save_pending_modification(phone: str, event: dict, ttl: int = 600):
-    """Store event pending modification (will be deleted when new booking is confirmed)."""
-    r = _get_pending_payment_redis()
-    if r:
-        r.setex(f"pending_modification:{phone}", ttl, json_lib.dumps(event))
-    else:
-        _pending_modifications[phone] = event
-
-
-def _get_pending_modification(phone: str) -> dict | None:
-    r = _get_pending_payment_redis()
-    if r:
-        raw = r.get(f"pending_modification:{phone}")
-        if raw:
-            return json_lib.loads(raw)
-        return None
-    return _pending_modifications.get(phone)
-
-
-def _delete_pending_modification(phone: str):
-    r = _get_pending_payment_redis()
-    if r:
-        r.delete(f"pending_modification:{phone}")
-    else:
-        _pending_modifications.pop(phone, None)
-
-
-def _save_pending_cancellation(phone: str, events: list[dict], ttl: int = 600):
-    """Store events pending cancellation for this phone (10 min TTL)."""
-    r = _get_pending_payment_redis()
-    if r:
-        r.setex(f"pending_cancellation:{phone}", ttl, json_lib.dumps(events))
-    else:
-        _pending_cancellations[phone] = events
-
-
-def _get_pending_cancellation(phone: str) -> list[dict] | None:
-    """Get events pending cancellation for this phone."""
-    r = _get_pending_payment_redis()
-    if r:
-        raw = r.get(f"pending_cancellation:{phone}")
-        if raw:
-            return json_lib.loads(raw)
-        return None
-    return _pending_cancellations.get(phone)
-
-
-def _delete_pending_cancellation(phone: str):
-    r = _get_pending_payment_redis()
-    if r:
-        r.delete(f"pending_cancellation:{phone}")
-    else:
-        _pending_cancellations.pop(phone, None)
-
-
-def _get_guest_lang(phone: str) -> str:
-    """Retrieve the guest's language from Redis or fallback memory."""
-    r = _get_pending_payment_redis()
+def _get_guest_lang(phone: str) -> str | None:
+    r = _get_redis()
     if r:
         lang = r.get(f"guest_lang:{phone}")
-        if lang:
-            return lang
-    return "it"
+        return lang if lang in SUPPORTED_LANGS else None
+    return _guest_langs.get(phone)
 
-def _set_guest_lang(phone: str, lang: str):
-    """Store the guest's language in Redis or fallback memory."""
-    r = _get_pending_payment_redis()
+
+def _set_guest_lang(phone: str, lang: str) -> None:
+    code = lang.strip().lower()[:2]
+    if code not in SUPPORTED_LANGS:
+        return
+    r = _get_redis()
     if r:
-        r.set(f"guest_lang:{phone}", lang)
+        r.set(f"guest_lang:{phone}", code)
+    else:
+        _guest_langs[phone] = code
 
-def _get_free_ranges(cal: CalendarClient, days_ahead: int = 90) -> list[dict]:
-    """Query Google Calendar freebusy for the next N days, return free date ranges."""
-    from datetime import date, timedelta
-    import pytz
 
-    today = date.today()
-    tz = cal._tz
-    start_dt = tz.localize(datetime.combine(today + timedelta(days=1), dt_time(0, 0)))
-    end_dt = tz.localize(datetime.combine(today + timedelta(days=days_ahead), dt_time(23, 59)))
-
-    try:
-        result = cal._service.freebusy().query(body={
-            "timeMin": start_dt.isoformat(),
-            "timeMax": end_dt.isoformat(),
-            "items": [{"id": cal._calendar_id}],
-        }).execute()
-        busy_periods = result["calendars"][cal._calendar_id]["busy"]
-    except Exception as e:
-        logger.error("freebusy query failed: %s", e)
-        return []
-
-    # Convert busy periods to a set of occupied nights.
-    # An event from 5 to 10 occupies nights 5, 6, 7, 8, 9. 
-    # Night 10 is NOT occupied (it's the checkout morning), so it can be a checkin date.
-    # If the calendar is totally free, busy_dates remains empty.
-    busy_dates: set[date] = set()
-    for bp in busy_periods:
-        bs = date.fromisoformat(bp["start"][:10])
-        be = date.fromisoformat(bp["end"][:10])
-        d = bs
-        while d < be:  # Strict inequality: don't occupy the checkout night
-            busy_dates.add(d)
-            d += timedelta(days=1)
-
-    # Also include Redis range_locks so free_ranges never contradicts is_range_available
-    r = _get_pending_payment_redis()
+def _save_pending_preview(phone: str, preview: dict, ttl: int = 900) -> None:
+    r = _get_redis()
     if r:
-        for key in r.keys("range_lock:*"):
-            key_str = key.decode("utf-8") if isinstance(key, bytes) else key
-            parts = key_str.split(":")
-            if len(parts) == 3:
-                try:
-                    ls = date.fromisoformat(parts[1])
-                    le = date.fromisoformat(parts[2])
-                    d = ls
-                    while d < le:
-                        busy_dates.add(d)
-                        d += timedelta(days=1)
-                except ValueError:
-                    pass
+        r.set(f"pending_preview:{phone}", json_lib.dumps(preview), ex=ttl)
+    else:
+        _pending_previews[phone] = preview
 
-    # Build free ranges from consecutive free nights
-    ranges: list[dict] = []
-    
-    # Fast path: if there are no busy dates at all, return one single big range
-    if not busy_dates:
-        ranges.append({
-            "start": (today + timedelta(days=1)).isoformat(), 
-            "end": (today + timedelta(days=days_ahead)).isoformat()
-        })
-        logger.info("Generated free_ranges (totally free): %s", ranges)
-        return ranges
 
-    range_start = None
-    for i in range(1, days_ahead + 1):
-        d = today + timedelta(days=i)
-        if d not in busy_dates:
-            if range_start is None:
-                range_start = d
-        else:
-            if range_start is not None:
-                # The free block ends on date 'd' (which is the first busy night).
-                # Date 'd' CAN be used as a checkout date for this free block!
-                ranges.append({"start": range_start.isoformat(), "end": d.isoformat()})
-                range_start = None
-    if range_start is not None:
-        ranges.append({"start": range_start.isoformat(), "end": (today + timedelta(days=days_ahead)).isoformat()})
+def _get_pending_preview(phone: str) -> dict | None:
+    r = _get_redis()
+    if r:
+        raw = r.get(f"pending_preview:{phone}")
+        if not raw:
+            return None
+        try:
+            return json_lib.loads(raw if isinstance(raw, str) else raw.decode("utf-8"))
+        except (ValueError, TypeError):
+            return None
+    return _pending_previews.get(phone)
 
-    logger.info("Generated free_ranges: %s", ranges)
-    return ranges
 
-def _get_calendar_client() -> CalendarClient | None:
-    if not CONFIG.get("modules", {}).get("booking"):
-        return None
-    global _calendar_client
-    if _calendar_client is None:
-        booking_cfg = CONFIG["booking"]
-        _calendar_client = CalendarClient(
-            calendar_id=booking_cfg["calendar_id"],
-            calendar_owner_email=booking_cfg["calendar_owner_email"],
-            timezone=CONFIG["client"].get("timezone", "UTC"),
+def _delete_pending_preview(phone: str) -> None:
+    r = _get_redis()
+    if r:
+        r.delete(f"pending_preview:{phone}")
+    else:
+        _pending_previews.pop(phone, None)
+
+
+def _clear_guest_state(phone: str) -> list[str]:
+    cleaned: list[str] = []
+    if hasattr(HISTORY, "clear") and HISTORY.clear(phone):
+        cleaned.append("history")
+    elif hasattr(HISTORY, "_store") and HISTORY._store.pop(phone, None) is not None:
+        cleaned.append("history")
+    r = _get_redis()
+    if r:
+        if r.delete(f"history:{phone}") and "history" not in cleaned:
+            cleaned.append("history")
+        if r.delete(f"guest_lang:{phone}"):
+            cleaned.append("guest_lang")
+        if r.delete(f"pending_preview:{phone}"):
+            cleaned.append("pending_preview")
+    else:
+        if _guest_langs.pop(phone, None) is not None:
+            cleaned.append("guest_lang")
+        if _pending_previews.pop(phone, None) is not None:
+            cleaned.append("pending_preview")
+    return cleaned
+
+
+def _infer_pay_mode(text: str) -> str | None:
+    low = (text or "").lower()
+    if re.search(r"\b(acconto|30\s*%|deposit|dep[oó]sito|acompte|anzahlung)\b", low):
+        return "deposit"
+    if re.search(r"\b(totale|intero|100\s*%|full|total|complet|gesamt)\b", low):
+        return "stripe"
+    return None
+
+
+def _normalize_pay_mode(raw: str | None) -> str | None:
+    val = (raw or "").strip().lower()
+    if val in ("stripe", "full", "100%", "totale"):
+        return "stripe"
+    if val in ("deposit", "30%", "acconto"):
+        return "deposit"
+    return None
+
+
+def _format_quote_error(error_key: str, lang: str, min_nights: int | None = None, free_ranges: list[dict] | None = None) -> str:
+    code = normalize_lang(lang)
+    if error_key == "errPast":
+        return {
+            "it": "La data di check-in non può essere nel passato. Quali altre date preferisci?",
+            "en": "The check-in date cannot be in the past. Which other dates would you prefer?",
+            "es": "La fecha de check-in no puede estar en el pasado. ¿Qué otras fechas prefieres?",
+            "fr": "La date de check-in ne peut pas être dans le passé. Quelles autres dates préférez-vous ?",
+            "de": "Das Check-in-Datum darf nicht in der Vergangenheit liegen. Welche anderen Daten bevorzugen Sie?",
+        }[code]
+    if error_key == "errMin":
+        n = min_nights or 2
+        return {
+            "it": f"Il soggiorno minimo per questo periodo è di {n} notti.",
+            "en": f"The minimum stay for this period is {n} nights.",
+            "es": f"La estancia mínima para este periodo es de {n} noches.",
+            "fr": f"Le séjour minimum pour cette période est de {n} nuits.",
+            "de": f"Der Mindestaufenthalt für diesen Zeitraum beträgt {n} Nächte.",
+        }[code]
+    if error_key == "errOcc":
+        base = {
+            "it": "Purtroppo le date richieste non sono disponibili.",
+            "en": "Unfortunately, the requested dates are not available.",
+            "es": "Lamentablemente, las fechas solicitadas no están disponibles.",
+            "fr": "Malheureusement, les dates demandées ne sont pas disponibles.",
+            "de": "Leider sind die gewünschten Daten nicht verfügbar.",
+        }[code]
+        if free_ranges:
+            alts = [
+                f"{format_date_long(r['start'], code)} – {format_date_long(r['end'], code)}"
+                for r in free_ranges[:3]
+            ]
+            prefix = {
+                "it": " Altre date libere: ",
+                "en": " Other available dates: ",
+                "es": " Otras fechas libres: ",
+                "fr": " Autres dates disponibles : ",
+                "de": " Andere freie Termine: ",
+            }[code]
+            return base + prefix + "; ".join(alts) + "."
+        return base
+    if error_key == "errName":
+        return {
+            "it": "Per completare la prenotazione mi serve il tuo nome e cognome completo. Come ti chiami?",
+            "en": "To complete the booking I need your full name. What is your full name?",
+            "es": "Para completar la reserva necesito tu nombre y apellido completos. ¿Cómo te llamas?",
+            "fr": "Pour finaliser la réservation, j'ai besoin de votre nom complet. Comment vous appelez-vous ?",
+            "de": "Um die Buchung abzuschließen, benötige ich Ihren vollständigen Namen. Wie heißen Sie?",
+        }[code]
+    return {
+        "it": "Si è verificato un problema nel calcolare il preventivo. Puoi riprovare tra poco?",
+        "en": "There was an issue calculating the quote. Could you try again shortly?",
+        "es": "Hubo un problema al calcular el presupuesto. ¿Puedes intentarlo de nuevo en unos momentos?",
+        "fr": "Un problème est survenu lors du calcul du devis. Pouvez-vous réessayer dans un instant ?",
+        "de": "Beim Berechnen des Angebots ist ein Fehler aufgetreten. Bitte versuchen Sie es gleich noch einmal.",
+    }[code]
+
+
+def _format_preview_recap(intent: dict, quote: dict, lang: str) -> str:
+    code = normalize_lang(lang)
+    booking_cfg = CONFIG.get("booking", {})
+    ci_time = booking_cfg.get("checkin_time", "15:00")
+    co_time = booking_cfg.get("checkout_time", "10:00")
+    ci_str = format_date_long(intent["checkin"], code)
+    co_str = format_date_long(intent["checkout"], code)
+    nights = quote["nights"]
+    guests = quote["guests"]
+    name = intent.get("user_name", "Ospite")
+
+    base_s = format_eur(quote["baseCents"])
+    disc_c = quote.get("discountCents", 0)
+    clean_c = quote.get("cleaningCents", 0)
+    tax_c = quote.get("taxCents", 0)
+    total_s = format_eur(quote["totalCents"])
+    dep_s = format_eur(quote["depositCents"])
+
+    labels = {
+        "it": ("*Riepilogo soggiorno*", "Check-in", f"dalle {ci_time}", "Check-out", f"entro le {co_time}", "Ospiti", "Intestatario", f"Soggiorno ({nights} notti)", "Sconto soggiorno lungo (≥7 notti)", "Pulizie finali", "Tassa di soggiorno", "Totale", "Acconto 30%", f"Vuoi procedere pagando il *totale ({total_s})* oppure l'*acconto del 30% ({dep_s})* con carta? La conferma è immediata."),
+        "en": ("*Stay summary*", "Check-in", f"from {ci_time}", "Check-out", f"by {co_time}", "Guests", "Guest name", f"Stay ({nights} nights)", "Long-stay discount (≥7 nights)", "Cleaning fee", "City tax", "Total", "30% deposit", f"Would you like to pay the *full amount ({total_s})* or the *30% deposit ({dep_s})* by card? Confirmation is instant."),
+        "es": ("*Resumen de estancia*", "Check-in", f"desde las {ci_time}", "Check-out", f"antes de las {co_time}", "Huéspedes", "A nombre de", f"Estancia ({nights} noches)", "Descuento estancia larga (≥7 noches)", "Limpieza final", "Tasa turística", "Total", "Depósito 30%", f"¿Prefieres pagar el *total ({total_s})* o el *depósito del 30% ({dep_s})* con tarjeta? La confirmación es inmediata."),
+        "fr": ("*Récapitulatif du séjour*", "Check-in", f"à partir de {ci_time}", "Check-out", f"avant {co_time}", "Voyageurs", "Au nom de", f"Séjour ({nights} nuits)", "Remise long séjour (≥7 nuits)", "Frais de ménage", "Taxe de séjour", "Total", "Acompte 30%", f"Souhaitez-vous payer le *montant total ({total_s})* ou l'*acompte de 30% ({dep_s})* par carte ? La confirmation est immédiate."),
+        "de": ("*Aufenthaltsübersicht*", "Check-in", f"ab {ci_time} Uhr", "Check-out", f"bis {co_time} Uhr", "Gäste", "Name", f"Aufenthalt ({nights} Nächte)", "Langzeitrabatt (≥7 Nächte)", "Endreinigung", "Kurtaxe", "Gesamt", "Anzahlung 30%", f"Möchten Sie den *Gesamtbetrag ({total_s})* oder die *30% Anzahlung ({dep_s})* per Karte zahlen? Die Bestätigung erfolgt sofort."),
+    }[code]
+
+    title, l_ci, t_ci, l_co, t_co, l_g, l_n, l_stay, l_disc, l_clean, l_tax, l_tot, l_dep, cta = labels
+    lines = [
+        title,
+        f"• {l_ci}: {ci_str} ({t_ci})",
+        f"• {l_co}: {co_str} ({t_co})",
+        f"• {l_g}: {guests} — {l_n}: {name}",
+        "",
+        f"• {l_stay}: {base_s}",
+    ]
+    if disc_c > 0:
+        lines.append(f"• {l_disc}: -{format_eur(disc_c)}")
+    if clean_c > 0:
+        lines.append(f"• {l_clean}: {format_eur(clean_c)}")
+    if tax_c > 0:
+        lines.append(f"• {l_tax}: {format_eur(tax_c)}")
+    lines += [
+        f"• *{l_tot}: {total_s}*",
+        f"• {l_dep}: {dep_s}",
+        "",
+        cta,
+    ]
+    return "\n".join(lines)
+
+
+def _format_checkout_link_msg(checkout_url: str, total_cents: int, due_cents: int, pay_mode: str, lang: str) -> str:
+    code = normalize_lang(lang)
+    due_s = format_eur(due_cents)
+    tot_s = format_eur(total_cents)
+    is_dep = pay_mode == "deposit"
+    if code == "en":
+        mode = f"30% deposit ({due_s} of {tot_s})" if is_dep else f"full amount ({tot_s})"
+        return f"Here is your secure Stripe link to pay the {mode}:\n{checkout_url}\n\nYour booking is confirmed immediately as soon as the payment is completed."
+    if code == "es":
+        mode = f"depósito del 30% ({due_s} de {tot_s})" if is_dep else f"importe total ({tot_s})"
+        return f"Aquí tienes tu enlace seguro de Stripe para pagar el {mode}:\n{checkout_url}\n\nTu reserva quedará confirmada de inmediato en cuanto se complete el pago."
+    if code == "fr":
+        mode = f"l'acompte de 30% ({due_s} sur {tot_s})" if is_dep else f"le montant total ({tot_s})"
+        return f"Voici votre lien sécurisé Stripe pour régler {mode} :\n{checkout_url}\n\nVotre réservation est confirmée immédiatement dès le paiement effectué."
+    if code == "de":
+        mode = f"die 30% Anzahlung ({due_s} von {tot_s})" if is_dep else f"den Gesamtbetrag ({tot_s})"
+        return f"Hier ist Ihr sicherer Stripe-Link für {mode}:\n{checkout_url}\n\nIhre Buchung wird sofort nach Abschluss der Zahlung bestätigt."
+    mode = f"l'acconto del 30% ({due_s} su {tot_s})" if is_dep else f"il totale ({tot_s})"
+    return f"Ecco il link sicuro Stripe per pagare {mode}:\n{checkout_url}\n\nLa prenotazione è confermata immediatamente appena completato il pagamento."
+
+
+def _format_booking_confirmed_guest(booking: dict) -> str:
+    code = normalize_lang(booking.get("locale"))
+    booking_cfg = CONFIG.get("booking", {})
+    ci_time = booking_cfg.get("checkin_time", "15:00")
+    co_time = booking_cfg.get("checkout_time", "10:00")
+    free_days = booking_cfg.get("cancellation_policy", {}).get("free_cancellation_days_before", 7)
+    ci = format_date_long(booking.get("checkIn", ""), code)
+    co = format_date_long(booking.get("checkOut", ""), code)
+    total_c = int(booking.get("totalCents", 0))
+    paid_c = int(booking.get("amountDueNowCents", total_c))
+    rem_c = max(0, total_c - paid_c)
+    name = booking.get("guestName", "")
+    guests = booking.get("guests", 1)
+
+    if code == "en":
+        bal = f"\n• Paid now: {format_eur(paid_c)} (remaining at check-in: {format_eur(rem_c)})" if rem_c > 0 else f"\n• Paid: {format_eur(paid_c)}"
+        return (
+            f"*Booking confirmed!* Thank you {name}.\n"
+            f"• Check-in: {ci} (from {ci_time})\n"
+            f"• Check-out: {co} (by {co_time})\n"
+            f"• Guests: {guests}\n"
+            f"• Total: {format_eur(total_c)}{bal}\n"
+            f"• Address: Via Luigi Rizzo 36, Rome\n\n"
+            f"Free cancellation up to {free_days} days before check-in. We look forward to welcoming you!"
         )
-    return _calendar_client
+    if code == "es":
+        bal = f"\n• Pagado ahora: {format_eur(paid_c)} (saldo a la llegada: {format_eur(rem_c)})" if rem_c > 0 else f"\n• Pagado: {format_eur(paid_c)}"
+        return (
+            f"*¡Reserva confirmada!* Gracias {name}.\n"
+            f"• Check-in: {ci} (desde las {ci_time})\n"
+            f"• Check-out: {co} (antes de las {co_time})\n"
+            f"• Huéspedes: {guests}\n"
+            f"• Total: {format_eur(total_c)}{bal}\n"
+            f"• Dirección: Via Luigi Rizzo 36, Roma\n\n"
+            f"Cancelación gratuita hasta {free_days} días antes del check-in. ¡Te esperamos!"
+        )
+    if code == "fr":
+        bal = f"\n• Payé maintenant : {format_eur(paid_c)} (solde à l'arrivée : {format_eur(rem_c)})" if rem_c > 0 else f"\n• Payé : {format_eur(paid_c)}"
+        return (
+            f"*Réservation confirmée !* Merci {name}.\n"
+            f"• Check-in : {ci} (à partir de {ci_time})\n"
+            f"• Check-out : {co} (avant {co_time})\n"
+            f"• Voyageurs : {guests}\n"
+            f"• Total : {format_eur(total_c)}{bal}\n"
+            f"• Adresse : Via Luigi Rizzo 36, Rome\n\n"
+            f"Annulation gratuite jusqu'à {free_days} jours avant le check-in. À bientôt !"
+        )
+    if code == "de":
+        bal = f"\n• Jetzt bezahlt: {format_eur(paid_c)} (Restbetrag vor Ort: {format_eur(rem_c)})" if rem_c > 0 else f"\n• Bezahlt: {format_eur(paid_c)}"
+        return (
+            f"*Buchung bestätigt!* Vielen Dank {name}.\n"
+            f"• Check-in: {ci} (ab {ci_time} Uhr)\n"
+            f"• Check-out: {co} (bis {co_time} Uhr)\n"
+            f"• Gäste: {guests}\n"
+            f"• Gesamt: {format_eur(total_c)}{bal}\n"
+            f"• Adresse: Via Luigi Rizzo 36, Rom\n\n"
+            f"Kostenlose Stornierung bis {free_days} Tage vor Check-in. Wir freuen uns auf Sie!"
+        )
+    bal = f"\n• Pagato ora: {format_eur(paid_c)} (saldo all'arrivo: {format_eur(rem_c)})" if rem_c > 0 else f"\n• Pagato: {format_eur(paid_c)}"
+    return (
+        f"*Prenotazione confermata!* Grazie {name}.\n"
+        f"• Check-in: {ci} (dalle {ci_time})\n"
+        f"• Check-out: {co} (entro le {co_time})\n"
+        f"• Ospiti: {guests}\n"
+        f"• Totale: {format_eur(total_c)}{bal}\n"
+        f"• Indirizzo: Via Luigi Rizzo 36, Roma\n\n"
+        f"Cancellazione gratuita fino a {free_days} giorni prima del check-in. Ti aspettiamo!"
+    )
+
+
+def _format_conflict_refunded_guest(booking: dict) -> str:
+    code = normalize_lang(booking.get("locale"))
+    ci = format_date_long(booking.get("checkIn", ""), code)
+    co = format_date_long(booking.get("checkOut", ""), code)
+    return {
+        "it": f"Ci scusiamo: le date dal {ci} al {co} sono state appena prenotate contemporaneamente da un altro ospite. Il tuo pagamento è stato *rimborsato automaticamente* su Stripe. Scrivici pure se vuoi verificare altre date!",
+        "en": f"We apologize: the dates from {ci} to {co} were booked simultaneously by another guest. Your payment has been *automatically refunded* via Stripe. Let us know if you'd like to check other dates!",
+        "es": f"Lo sentimos: las fechas del {ci} al {co} se reservaron simultáneamente por otro huésped. Tu pago ha sido *reembolsado automáticamente* en Stripe. ¡Escríbenos si quieres comprobar otras fechas!",
+        "fr": f"Nous sommes désolés : les dates du {ci} au {co} viennent d'être réservées simultanément. Votre paiement a été *remboursé automatiquement* via Stripe. N'hésitez pas à nous demander d'autres dates !",
+        "de": f"Es tut uns leid: Der Zeitraum vom {ci} bis {co} wurde zeitgleich anderweitig gebucht. Ihre Zahlung wurde über Stripe *automatisch erstattet*. Schreiben Sie uns gerne für alternative Daten!",
+    }[code]
+
+
+async def _notify_hosts(message: str) -> int:
+    notified = 0
+    for host in _get_hosts(CONFIG):
+        host_phone = host.get("phone")
+        if not host_phone:
+            continue
+        try:
+            await WA.send_text(host_phone, message)
+            notified += 1
+        except Exception as exc:
+            logger.error("Failed to notify host %s: %s", host.get("name", host_phone), exc)
+    return notified
 
 
 @asynccontextmanager
@@ -285,7 +447,6 @@ async def receive_message(request: Request):
         entry = data["entry"][0]
         change = entry["changes"][0]["value"]
 
-        # Ignore status updates (delivered, read, etc.)
         if "statuses" in change:
             return Response(status_code=200)
 
@@ -299,80 +460,27 @@ async def receive_message(request: Request):
             media_id = message["audio"]["id"]
             try:
                 audio_bytes, mime_type = await WA.download_media(media_id)
-                guest_lang = _get_guest_lang(phone)
-                user_text = transcribe_audio(audio_bytes, mime_type, lang=guest_lang)
+                user_text = transcribe_audio(audio_bytes, mime_type, lang=_get_guest_lang(phone))
                 logger.info("Audio transcribed for %s: %s", phone, user_text[:100])
-            except Exception as e:
-                logger.error("Audio transcription failed: %s", e)
-                await WA.send_text(phone, "I couldn't process your audio. Could you send it as text instead?")
+            except Exception as exc:
+                logger.error("Audio transcription failed: %s", exc)
+                await WA.send_text(phone, "Non sono riuscito a elaborare l'audio. Puoi scrivermelo come testo? / Could you send it as text instead?")
                 return Response(status_code=200)
         else:
-            await WA.send_text(phone, "I can only process text and audio messages for now.")
+            await WA.send_text(phone, "Al momento posso elaborare solo messaggi di testo e audio. / I can only process text and audio messages for now.")
             return Response(status_code=200)
 
-        # Approver-only debug command: reset state scoped strictly to the requesting phone
-        if user_text.strip().upper() == "RESET" and is_approver(phone, CONFIG):
-            from core.phone import normalize_phone
-
-            requester_norm = normalize_phone(phone)
-            r = _get_pending_payment_redis()
-            cleaned = []
-            if r:
-                r.delete(f"history:{phone}")
-                for key in r.keys("range_lock:*"):
-                    owner = r.get(key)
-                    owner_str = owner.decode("utf-8") if isinstance(owner, bytes) else owner
-                    if owner_str and (owner_str == phone or normalize_phone(owner_str) == requester_norm):
-                        r.delete(key)
-                for key in r.keys("approval:*"):
-                    key_str = key.decode("utf-8") if isinstance(key, bytes) else key
-                    if key_str.startswith("approval:claim:"):
-                        continue
-                    raw = r.get(key)
-                    if not raw:
-                        continue
-                    try:
-                        req_data = json_lib.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-                    except (ValueError, TypeError):
-                        continue
-                    req_phone = req_data.get("guest_phone", "") if isinstance(req_data, dict) else ""
-                    if req_phone and normalize_phone(req_phone) == requester_norm:
-                        r.delete(key)
-                r.delete(f"pending_modification:{phone}")
-                r.delete(f"pending_cancellation:{phone}")
-                r.delete(f"pending_preview:{phone}")
-                r.delete(f"guest_lang:{phone}")
-                cleaned.append("redis")
-            if hasattr(HISTORY, '_store'):
-                HISTORY._store.pop(phone, None)
-                cleaned.append("memory")
-
-            # Clean calendar events for this phone only
-            cal = _get_calendar_client()
-            if cal:
-                events = cal.find_upcoming_events_by_phone(phone)
-                for ev in events:
-                    cal.delete_event(ev["id"])
-                    cleaned.append(f"cal:{ev['id']}")
-
-            await WA.send_text(phone, f"[SYSTEM] Memoria, lock e calendario resettati per il tuo numero. ({','.join(cleaned)})")
+        # Host-only debug command: reset chat state scoped strictly to the requesting phone
+        if user_text.strip().upper() == "RESET" and _is_host(phone, CONFIG):
+            cleaned = _clear_guest_state(phone)
+            await WA.send_text(phone, f"[SYSTEM] Stato chat resettato per il tuo numero. ({','.join(cleaned) or 'clean'})")
             return Response(status_code=200)
 
     except (KeyError, IndexError):
         return Response(status_code=200)
 
-    # Intercept approver messages BEFORE the normal flow
-    if is_approver(phone, CONFIG):
-        r = _get_pending_payment_redis()
-        if r:
-            result = await handle_approval_message(r, CONFIG, WA, phone, user_text)
-            if result != "ignored":
-                return Response(status_code=200)
-
-    # Prevent concurrent processing for the same phone number
     if not _acquire_message_lock(phone):
         logger.info("Message from %s skipped (already processing)", phone)
-        # Still add to history so the next response has context
         HISTORY.add(phone, "user", user_text)
         return Response(status_code=200)
 
@@ -384,639 +492,340 @@ async def receive_message(request: Request):
     return Response(status_code=200)
 
 
-async def _process_message(phone: str, user_text: str):
-    """Process a single message with lock already held."""
-    # Get conversation history
+async def _process_message(phone: str, user_text: str) -> None:
     history = HISTORY.get(phone)
     HISTORY.add(phone, "user", user_text)
 
-    # Proactively detect modification intent from user text and save pending state
-    # This ensures the state survives even if many messages pass before booking_confirmed
-    if not _get_pending_modification(phone):
-        words = set(user_text.lower().split())
-        if words & _MODIFICATION_KEYWORDS:
-            cal = _get_calendar_client()
-            if cal:
-                events = cal.find_upcoming_events_by_phone(phone)
-                if events:
-                    _save_pending_modification(phone, events[0])
-                    logger.info("Proactive modification state saved for %s", phone)
+    stored_lang = _get_guest_lang(phone)
+    guest_lang = detect_language(user_text, fallback=stored_lang)
+    if guest_lang:
+        _set_guest_lang(phone, guest_lang)
 
-    # Load language-specific knowledge
-    guest_lang = _get_guest_lang(phone)
-    knowledge = load_knowledge(guest_lang)
+    knowledge = load_knowledge(guest_lang or "it")
 
-    cal = _get_calendar_client()
-    free_ranges = _get_free_ranges(cal) if cal else []
+    free_ranges: list[dict] = []
+    if CONFIG.get("modules", {}).get("booking"):
+        try:
+            blocked = await _get_bnb_api().get_blocked_ranges()
+            free_ranges = compute_free_ranges(blocked, days_ahead=90)
+        except BnbApiError as exc:
+            logger.error("Availability fetch failed: %s", exc)
 
-    # Get AI response
     ai_response = get_ai_response(
         user_message=user_text,
         history=history,
         config=CONFIG,
         knowledge=knowledge,
         free_ranges=free_ranges,
-        detected_lang=guest_lang
+        detected_lang=guest_lang,
     )
 
-    # Check for intent
     intent, visible_response = extract_intent(ai_response)
-
-    if intent:
-        if "lang" in intent:
-            _set_guest_lang(phone, intent["lang"])
-            
-        if CONFIG.get("modules", {}).get("booking"):
-            intent_type = intent.get("intent", "")
-            logger.info("Intent detected: %s", intent)
-
-            if intent_type == "booking_preview":
-                r = _get_pending_payment_redis()
-                if r and r.get(f"pending_preview:{phone}"):
-                    try:
-                        prev_str = r.get(f"pending_preview:{phone}")
-                        prev = json_lib.loads(prev_str if isinstance(prev_str, str) else prev_str.decode("utf-8"))
-                        if prev.get("checkin") == intent.get("checkin") and prev.get("checkout") == intent.get("checkout"):
-                            logger.info("Promoting repeated booking_preview to booking_requested for %s (%s→%s)", phone, intent.get("checkin"), intent.get("checkout"))
-                            intent_type = "booking_requested"
-                            intent["intent"] = "booking_requested"
-                    except Exception as ex:
-                        logger.warning("Error checking pending_preview: %s", ex)
-
-            if intent_type == "booking_requested":
-                r = _get_pending_payment_redis()
-                if r: r.delete(f"pending_preview:{phone}")
-                await _handle_booking_requested(phone, intent, visible_response)
-            elif intent_type == "booking_preview":
-                await _handle_booking_preview(phone, intent, visible_response, free_ranges)
-            elif intent_type == "cancellation_request":
-                await _handle_cancellation_request(phone, visible_response)
-            elif intent_type == "cancellation_confirmed":
-                await _handle_cancellation_confirmed(phone, intent, visible_response)
-            elif intent_type == "modification_request":
-                await _handle_modification_request(phone, visible_response)
-            elif intent_type == "modification_confirmed":
-                await _handle_modification_confirmed(phone, intent, visible_response)
-            else:
-                HISTORY.add(phone, "assistant", visible_response or ai_response)
-                await WA.send_text(phone, visible_response or ai_response)
-        else:
-            HISTORY.add(phone, "assistant", visible_response or ai_response)
-            await WA.send_text(phone, visible_response or ai_response)
-    else:
+    if not intent:
         HISTORY.add(phone, "assistant", ai_response)
         await WA.send_text(phone, ai_response)
-
-
-def _validate_booking_request(checkin: date, checkout: date, guests: int) -> str | None:
-    """Shared date/guest validation for preview + confirm. Returns error msg or None."""
-    import pytz
-    from datetime import datetime
-    timezone = pytz.timezone(CONFIG["client"]["timezone"])
-    today = datetime.now(timezone).date()
-    if checkin < today:
-        return "La data di check-in non può essere nel passato. Quali altre date cerchi?"
-    if checkout <= checkin:
-        return "La data di check-out deve essere successiva al check-in."
-    nights = (checkout - checkin).days
-    min_stay_periods = CONFIG["booking"].get("minimum_stay_periods", [])
-    from modules.booking.pricing import min_nights_required
-    min_stay = min_nights_required(checkin, checkout, min_stay_periods)
-    if nights < min_stay:
-        return f"Il soggiorno minimo in questo periodo è di {min_stay} notti."
-    max_guests = CONFIG["booking"].get("max_guests", 2)
-    if guests > max_guests:
-        return f"Possiamo ospitare al massimo {max_guests} persone."
-    return None
-
-
-def _check_available_with_cleanup(cal: CalendarClient, checkin: date, checkout: date, phone: str) -> bool:
-    """Availability check that sweeps abandoned yellow events before giving up."""
-    if cal.is_range_available(checkin, checkout, requester_phone=phone):
-        return True
-    cal.cleanup_stale_pending_overlapping(checkin, checkout)
-    return cal.is_range_available(checkin, checkout, requester_phone=phone)
-
-
-async def _handle_booking_preview(phone: str, intent: dict, visible_response: str, free_ranges: list[dict]):
-    """Validate availability + quote a server-computed price BEFORE asking the guest to confirm."""
-    cal = _get_calendar_client()
-    if cal is None:
-        HISTORY.add(phone, "assistant", visible_response)
-        await WA.send_text(phone, visible_response)
         return
 
+    if intent.get("lang"):
+        _set_guest_lang(phone, intent["lang"])
+    effective_lang = normalize_lang(intent.get("lang") or guest_lang)
+
+    if not CONFIG.get("modules", {}).get("booking"):
+        reply = visible_response or ai_response
+        HISTORY.add(phone, "assistant", reply)
+        await WA.send_text(phone, reply)
+        return
+
+    intent_type = intent.get("intent", "")
+    logger.info("Intent detected: %s", intent_type)
+
+    # Promote repeated booking_preview when guest clearly selected a payment mode for the same dates
+    if intent_type == "booking_preview":
+        prev = _get_pending_preview(phone)
+        inferred = _infer_pay_mode(user_text)
+        if prev and inferred and prev.get("checkin") == intent.get("checkin") and prev.get("checkout") == intent.get("checkout"):
+            intent = {**prev, **intent, "intent": "booking_checkout", "pay_mode": inferred}
+            intent_type = "booking_checkout"
+
+    if intent_type == "booking_preview":
+        await _handle_booking_preview(phone, intent, effective_lang, free_ranges)
+    elif intent_type == "booking_checkout":
+        await _handle_booking_checkout(phone, intent, effective_lang, free_ranges)
+    elif intent_type == "host_handoff":
+        await _handle_host_handoff(phone, intent, user_text, effective_lang)
+    else:
+        reply = visible_response or ai_response
+        HISTORY.add(phone, "assistant", reply)
+        await WA.send_text(phone, reply)
+
+
+async def _handle_booking_preview(phone: str, intent: dict, lang: str, free_ranges: list[dict]) -> None:
+    checkin = (intent.get("checkin") or "").strip()
+    checkout = (intent.get("checkout") or "").strip()
     try:
-        checkin_date = date.fromisoformat(intent["checkin"])
-        checkout_date = date.fromisoformat(intent["checkout"])
-    except (ValueError, KeyError) as e:
-        logger.warning("Invalid date in preview intent: %s", e)
-        error_msg = "C'è stato un problema con le date. Puoi riprovare?"
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
+        guests = int(intent.get("guests", 1))
+    except (TypeError, ValueError):
+        guests = 1
 
-    guests = intent.get("guests", 1)
-    err = _validate_booking_request(checkin_date, checkout_date, guests)
-    if err:
-        HISTORY.add(phone, "assistant", err)
-        await WA.send_text(phone, err)
-        return
-
-    if cal.has_pending_lock(checkin_date, checkout_date, phone):
-        msg = "La tua richiesta per queste date è già in attesa di approvazione! Ti contatteremo non appena l'host avrà confermato."
+    max_guests = CONFIG.get("booking", {}).get("max_guests", 2)
+    if guests < 1 or guests > max_guests:
+        msg = {
+            "it": f"La stanza ospita al massimo {max_guests} persone.",
+            "en": f"The room accommodates up to {max_guests} guests.",
+            "es": f"La habitación aloja un máximo de {max_guests} personas.",
+            "fr": f"La chambre accueille au maximum {max_guests} personnes.",
+            "de": f"Das Zimmer bietet Platz für maximal {max_guests} Gäste.",
+        }[lang]
         HISTORY.add(phone, "assistant", msg)
         await WA.send_text(phone, msg)
         return
 
-    if not _check_available_with_cleanup(cal, checkin_date, checkout_date, phone):
-        logger.warning("[DEBUG-avail] _handle_booking_preview: dates %s→%s NOT available for phone %s", checkin_date, checkout_date, phone)
-        error_msg = (
-            f"Purtroppo le date dal {checkin_date.strftime('%d/%m')} "
-            f"al {checkout_date.strftime('%d/%m')} non sono disponibili."
-        )
-        if free_ranges:
-            alts = []
-            for r in free_ranges[:3]:
-                try:
-                    s = date.fromisoformat(r["start"]).strftime("%d/%m")
-                    e = date.fromisoformat(r["end"]).strftime("%d/%m")
-                    alts.append(f"{s}–{e}")
-                except ValueError:
-                    continue
-            if alts:
-                error_msg += " Altre date libere: " + "; ".join(alts) + "."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
-
-    from modules.booking.pricing import price_for_stay
-    pricing_periods = CONFIG["booking"].get("pricing_periods", [])
     try:
-        total_price = price_for_stay(checkin_date, checkout_date, pricing_periods)
-    except Exception as e:
-        logger.error("Pricing error: %s", e)
-        error_msg = "Non sono riuscito a calcolare il prezzo per queste date. Per favore riprova o contattaci."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        quote = await _get_bnb_api().get_quote(checkin, checkout, guests)
+    except BnbApiError as exc:
+        logger.error("Quote API error: %s", exc)
+        msg = _format_quote_error("errServer", lang)
+        HISTORY.add(phone, "assistant", msg)
+        await WA.send_text(phone, msg)
         return
 
-    nights = (checkout_date - checkin_date).days
-    per_night = total_price // nights if nights else total_price
-    
-    # Store the exact intent data in history so the AI can read it back when confirming
-    HISTORY.add(phone, "assistant", visible_response)
-    
-    checkin_time = CONFIG["booking"].get("checkin_time", "15:00")
-    checkout_time = CONFIG["booking"].get("checkout_time", "10:00")
-    recap = (
-        f"*Riepilogo:*\n"
-        f"Check-in: {checkin_date.strftime('%d/%m')} (dalle ore {checkin_time})\n"
-        f"Check-out: {checkout_date.strftime('%d/%m')} (entro le ore {checkout_time})\n"
-        f"{nights} notti × €{per_night} = *€{total_price}*\n"
-        f"{guests} ospiti, a nome {intent.get('user_name', 'Ospite')}\n\n"
-        f"Confermi?"
-    )
-    # The recap itself goes to the user, but we inject a small invisible hint in the assistant's memory
-    # so Claude knows the recap was shown and what exactly to confirm.
-    HISTORY.add(phone, "assistant", recap + "\n[SYSTEM NOTE: If the user says Yes/Si, reply with booking_requested using exactly these dates and names]")
-    
-    # Save preview state so subsequent confirmation promotes to requested even if LLM repeats preview
-    r = _get_pending_payment_redis()
-    if r and intent.get("checkin") and intent.get("checkout"):
-        r.set(f"pending_preview:{phone}", json_lib.dumps(intent), ex=900)
+    if not quote.get("ok"):
+        msg = _format_quote_error(quote.get("errorKey", "errServer"), lang, quote.get("minNights"), free_ranges)
+        HISTORY.add(phone, "assistant", msg)
+        await WA.send_text(phone, msg)
+        return
 
-    # Send only the clean recap to WhatsApp to avoid double-message spam
+    recap = _format_preview_recap(intent, quote, lang)
+    preview_data = {
+        "checkin": checkin,
+        "checkout": checkout,
+        "guests": guests,
+        "user_name": intent.get("user_name", "Ospite"),
+        "lang": lang,
+    }
+    _save_pending_preview(phone, preview_data)
+    HISTORY.add(
+        phone,
+        "assistant",
+        recap + "\n[SYSTEM NOTE: When guest picks 100%/full emit booking_checkout pay_mode='stripe'; when 30%/deposit emit pay_mode='deposit']",
+    )
     await WA.send_text(phone, recap)
 
 
-async def _handle_booking_requested(phone: str, intent: dict, visible_response: str):
-    """Process a requested booking intent."""
-    cal = _get_calendar_client()
-    if cal is None:
-        HISTORY.add(phone, "assistant", visible_response)
-        await WA.send_text(phone, visible_response)
-        return
-
-    logger.info("[INTENT] %s", intent)
-    
+async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ranges: list[dict]) -> None:
+    prev = _get_pending_preview(phone) or {}
+    checkin = (intent.get("checkin") or prev.get("checkin") or "").strip()
+    checkout = (intent.get("checkout") or prev.get("checkout") or "").strip()
+    user_name = (intent.get("user_name") or prev.get("user_name") or "Ospite").strip()
     try:
-        checkin_date = date.fromisoformat(intent["checkin"])
-        checkout_date = date.fromisoformat(intent["checkout"])
-    except (ValueError, KeyError) as e:
-        logger.warning("Invalid date in intent: %s", e)
-        error_msg = "C'è stato un problema con le date. Puoi riprovare?"
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
-
-    guests = intent.get("guests", 1)
-    err = _validate_booking_request(checkin_date, checkout_date, guests)
-    if err:
-        HISTORY.add(phone, "assistant", err)
-        await WA.send_text(phone, err)
-        return
-
-    # Duplicate guard: guest already has a pending request for these dates
-    if cal.has_pending_lock(checkin_date, checkout_date, phone):
-        msg = "La tua richiesta per queste date è già in attesa di approvazione! Ti contatteremo non appena l'host avrà confermato."
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
-        return
-
-    if not _check_available_with_cleanup(cal, checkin_date, checkout_date, phone):
-        error_msg = f"Purtroppo le date dal {checkin_date.strftime('%d/%m')} al {checkout_date.strftime('%d/%m')} non sono disponibili. Vuoi controllare altri giorni?"
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
-        
-    # Calculate price
-    from modules.booking.pricing import price_for_stay
-    pricing_periods = CONFIG["booking"].get("pricing_periods", [])
-    try:
-        total_price = price_for_stay(checkin_date, checkout_date, pricing_periods)
-    except Exception as e:
-        logger.error("Pricing error: %s", e)
-        error_msg = "Non sono riuscito a calcolare il prezzo per queste date. Per favore riprova o contattaci."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
-
-    # Create YELLOW event on Calendar immediately (visible to owners)
-    from core.phone import normalize_phone
-    guest_phone = normalize_phone(phone)
-
-    event_id = cal.create_event(
-        checkin_date=checkin_date,
-        checkout_date=checkout_date,
-        guest_name=intent.get("user_name", "Ospite"),
-        guest_phone=guest_phone,
-        guests_count=guests,
-        total_price=total_price,
-        language=intent.get("lang", "it"),
-        payment_state="pending_approval",
-        request_id="pending",
-        color_id=CalendarClient.COLOR_PENDING,
-    )
-
-    cal.lock_range(checkin_date, checkout_date, requester_phone=phone)
-
-    from modules.approval.workflow import create_request
-    redis_client = _get_pending_payment_redis()
-
-    request_data = {
-        "type": "create",
-        "guest_phone": guest_phone,
-        "guest_name": intent.get("user_name", "Ospite"),
-        "checkin": checkin_date.isoformat(),
-        "checkout": checkout_date.isoformat(),
-        "guests": guests,
-        "total": total_price,
-        "lang": intent.get("lang", "it"),
-        "event_id": event_id,
-    }
-
-    await create_request(redis_client, CONFIG, WA, request_data)
-
-    # Send pending message once (we do not tell them confirmed)
-    if visible_response:
-        HISTORY.add(phone, "assistant", visible_response)
-        await WA.send_text(phone, visible_response)
-
-
-async def _handle_cancellation_request(phone: str, visible_response: str):
-    """User wants to cancel — find their upcoming events."""
-    cal = _get_calendar_client()
-    if cal is None:
-        await WA.send_text(phone, "The booking module is not available.")
-        return
-
-    events = cal.find_upcoming_events_by_phone(phone)
-
-    if not events:
-        msg = "I couldn't find any appointments booked with your number. Is there anything else I can help with?"
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
-        return
-
-    _save_pending_cancellation(phone, events)
-
-    if len(events) == 1:
-        e = events[0]
-        msg = (
-            f"{visible_response}\n\n"
-            f"I found this appointment:\n"
-            f"*{e['summary']}*\n"
-            f"Date: {e['date']}\n"
-            f"Time: {e['time']}\n"
-            f"Location: {e['location']}\n\n"
-            f"Do you confirm you want to cancel it?"
-        )
-    else:
-        lines = [f"{visible_response}\n\nI found these appointments:\n"]
-        for i, e in enumerate(events, 1):
-            lines.append(
-                f"{i}. *{e['summary']}* — {e['date']} at {e['time']} at {e['location']}"
-            )
-        lines.append("\nWhich one would you like to cancel?")
-        msg = "\n".join(lines)
-
-    HISTORY.add(phone, "assistant", msg)
-    await WA.send_text(phone, msg)
-
-
-async def _handle_cancellation_confirmed(phone: str, intent: dict, visible_response: str):
-    """User confirmed cancellation — request approval."""
-    cal = _get_calendar_client()
-    if cal is None:
-        await WA.send_text(phone, "The booking module is not available.")
-        return
-
-    events = _get_pending_cancellation(phone)
-    if not events:
-        msg = "I couldn't find an active cancellation request. Would you like to cancel an appointment? Let me know and I'll look up your bookings."
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
-        return
-
-    event_index = intent.get("event_index", 1)
-    try:
-        event_index = int(event_index)
+        guests = int(intent.get("guests") or prev.get("guests") or 1)
     except (TypeError, ValueError):
-        event_index = 1
+        guests = 1
 
-    if event_index < 1 or event_index > len(events):
-        msg = f"Invalid number. Please choose a number from 1 to {len(events)}."
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
-        return
-
-    event = events[event_index - 1]
-
-    try:
-        from modules.approval.workflow import create_request
-        redis_client = _get_pending_payment_redis()
-        
-        # Create cancellation approval request
-        # Parse the checkin date from the start time or use the English date string loosely
-        # For simplicity we extract it from description which may have what we need, or from 'date'
-        from datetime import datetime
-        import pytz
-        tz = pytz.timezone(CONFIG["client"]["timezone"])
-        # Format date as human-readable English was done in calendar list. Let's just pass the string.
-        
-        request_data = {
-            "type": "cancel",
-            "guest_phone": phone,
-            "guest_name": "Ospite",  # Could extract from summary
-            "event_id": event["id"],
-            "summary": event.get("summary", ""),
-            "dates": f"{event.get('date')} at {event.get('time')}",
-            "checkin_str": event.get("date"), # Need enough to check free cancellation policy later
-            "total": 0, # Don't care for cancel display
-            "lang": _get_guest_lang(phone)
-        }
-        
-        await create_request(redis_client, CONFIG, WA, request_data)
-        
-        _delete_pending_cancellation(phone)
-        
-        msg = (
-            f"La tua richiesta di cancellazione per *{event['summary']}* del {event['date']} è stata inviata per l'approvazione. "
-            f"Ti avviseremo non appena verrà confermata."
-        )
-        logger.info("Cancellation request created for event: %s for phone %s", event["id"], phone)
-    except Exception as e:
-        logger.error("Failed to create cancellation request: %s", e)
-        msg = "C'è stato un problema nel processare la richiesta. Per favore contattaci direttamente."
-
-    HISTORY.add(phone, "assistant", msg)
-    await WA.send_text(phone, msg)
-
-
-async def _handle_modification_request(phone: str, visible_response: str):
-    """User wants to modify — show their events and ask for new date.
-    The old event is NOT deleted yet. It gets deleted when the new booking is confirmed."""
-    cal = _get_calendar_client()
-    if cal is None:
-        await WA.send_text(phone, "The booking module is not available.")
-        return
-
-    events = cal.find_upcoming_events_by_phone(phone)
-
-    if not events:
-        msg = "I couldn't find any appointments booked with your number. Would you like to book a new one?"
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
-        return
-
-    if len(events) == 1:
-        e = events[0]
-        # Store the event to delete later when the new booking is confirmed
-        _save_pending_modification(phone, e)
-        msg = (
-            f"{visible_response}\n\n"
-            f"I found your appointment:\n"
-            f"*{e['summary']}*\n"
-            f"Date: {e['date']}\n"
-            f"Time: {e['time']}\n"
-            f"Location: {e['location']}\n\n"
-            f"What date and time would you like to change it to?"
-        )
-    else:
-        # Instead of pending_cancellation, we use pending_modification logic for the index
-        _save_pending_cancellation(phone, events)
-        lines = [f"{visible_response}\n\nI found these appointments:\n"]
-        for i, e in enumerate(events, 1):
-            lines.append(
-                f"{i}. *{e['summary']}* — {e['date']} at {e['time']} at {e['location']}"
-            )
-        lines.append("\nWhich one would you like to modify?")
-        msg = "\n".join(lines)
-
-    HISTORY.add(phone, "assistant", msg)
-    await WA.send_text(phone, msg)
-
-
-async def _handle_modification_confirmed(phone: str, intent: dict, visible_response: str):
-    """User confirmed their new modification details — send to approvers."""
-    cal = _get_calendar_client()
-    if cal is None:
-        await WA.send_text(phone, "The booking module is not available.")
-        return
-
-    # Check if they are answering the "which one" question
-    events = _get_pending_cancellation(phone)
-    if events and "event_index" in intent:
-        event_index = intent.get("event_index", 1)
-        try:
-            event_index = int(event_index)
-        except (TypeError, ValueError):
-            event_index = 1
-
-        if event_index < 1 or event_index > len(events):
-            msg = f"Invalid number. Please choose a number from 1 to {len(events)}."
-            HISTORY.add(phone, "assistant", msg)
-            await WA.send_text(phone, msg)
-            return
-
-        event = events[event_index - 1]
-        _delete_pending_cancellation(phone)
-        _save_pending_modification(phone, event)
-
-        msg = (
-            f"Sure, let's modify *{event['summary']}* on {event['date']} at {event['time']}.\n\n"
-            f"What date and time would you like to change it to?"
-        )
-        HISTORY.add(phone, "assistant", msg)
-        await WA.send_text(phone, msg)
-        return
-
-    # User provided new dates
-    old_event = _get_pending_modification(phone)
-    if not old_event:
-        msg = "I couldn't find an active modification request. Would you like to modify an appointment?"
+    pay_mode = _normalize_pay_mode(intent.get("pay_mode") or intent.get("payMode"))
+    if not pay_mode:
+        msg = {
+            "it": "Preferisci pagare il *totale (100%)* oppure l'*acconto del 30%* con carta?",
+            "en": "Would you prefer to pay the *full amount (100%)* or the *30% deposit* by card?",
+            "es": "¿Prefieres pagar el *importe total (100%)* o el *depósito del 30%* con tarjeta?",
+            "fr": "Préférez-vous payer le *montant total (100%)* ou l'*acompte de 30%* par carte ?",
+            "de": "Möchten Sie den *Gesamtbetrag (100%)* oder die *30% Anzahlung* per Karte zahlen?",
+        }[lang]
         HISTORY.add(phone, "assistant", msg)
         await WA.send_text(phone, msg)
         return
 
     try:
-        checkin_date = date.fromisoformat(intent["checkin"])
-        checkout_date = date.fromisoformat(intent["checkout"])
-    except (ValueError, KeyError) as e:
-        logger.warning("Invalid date in intent: %s", e)
-        error_msg = "C'è stato un problema con le date. Puoi riprovare?"
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+        res = await _get_bnb_api().create_booking(
+            checkin=checkin,
+            checkout=checkout,
+            guests=guests,
+            name=user_name,
+            guest_phone=normalize_phone(phone),
+            pay_mode=pay_mode,
+            locale=lang,
+            email=intent.get("email") or None,
+        )
+    except BnbApiError as exc:
+        logger.error("Create booking API error: %s", exc)
+        msg = _format_quote_error("errServer", lang)
+        HISTORY.add(phone, "assistant", msg)
+        await WA.send_text(phone, msg)
         return
 
-    import pytz
-    from datetime import datetime
-    timezone = pytz.timezone(CONFIG["client"]["timezone"])
-    today = datetime.now(timezone).date()
-    
-    if checkin_date < today:
-        error_msg = "La data di check-in non può essere nel passato. Quali altre date cerchi?"
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
-        
-    if checkout_date <= checkin_date:
-        error_msg = "La data di check-out deve essere successiva al check-in."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
+    if not res.get("ok"):
+        msg = _format_quote_error(res.get("errorKey", "errServer"), lang, res.get("minNights"), free_ranges)
+        HISTORY.add(phone, "assistant", msg)
+        await WA.send_text(phone, msg)
         return
 
-    # Verify new availability excluding old event
-    if not cal.is_range_available(checkin_date, checkout_date, requester_phone=phone, exclude_event_id=old_event["id"]):
-        error_msg = f"Purtroppo le date dal {checkin_date.strftime('%d/%m')} al {checkout_date.strftime('%d/%m')} non sono disponibili. Vuoi controllare altri giorni?"
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
-
-    guests = intent.get("guests", 1)
-    
-    from modules.booking.pricing import price_for_stay
-    pricing_periods = CONFIG["booking"].get("pricing_periods", [])
-    try:
-        total_price = price_for_stay(checkin_date, checkout_date, pricing_periods)
-    except Exception as e:
-        logger.error("Pricing error: %s", e)
-        error_msg = "Non sono riuscito a calcolare il prezzo per queste date. Per favore riprova o contattaci."
-        HISTORY.add(phone, "assistant", error_msg)
-        await WA.send_text(phone, error_msg)
-        return
-
-    cal.lock_range(checkin_date, checkout_date, requester_phone=phone)
-
-    # Create YELLOW event for the new dates
-    new_event_id = cal.create_event(
-        checkin_date=checkin_date,
-        checkout_date=checkout_date,
-        guest_name=intent.get("user_name", "Ospite"),
-        guest_phone=phone,
-        guests_count=guests,
-        total_price=total_price,
-        language=intent.get("lang", "it"),
-        payment_state="pending_approval",
-        request_id="pending",
-        color_id=CalendarClient.COLOR_PENDING,
+    _delete_pending_preview(phone)
+    msg = _format_checkout_link_msg(
+        checkout_url=res["checkoutUrl"],
+        total_cents=int(res["totalCents"]),
+        due_cents=int(res["amountDueNowCents"]),
+        pay_mode=pay_mode,
+        lang=lang,
     )
-
-    try:
-        from modules.approval.workflow import create_request
-        redis_client = _get_pending_payment_redis()
-        
-        request_data = {
-            "type": "modify",
-            "guest_phone": phone,
-            "guest_name": intent.get("user_name", "Ospite"),
-            "event_id": old_event["id"],
-            "new_event_id": new_event_id,
-            "checkin": checkin_date.isoformat(),
-            "checkout": checkout_date.isoformat(),
-            "guests": guests,
-            "total": total_price,
-            "lang": intent.get("lang", "it")
-        }
-        
-        await create_request(redis_client, CONFIG, WA, request_data)
-        _delete_pending_modification(phone)
-        
-        msg = (
-            f"La tua richiesta di modifica per il soggiorno dal {checkin_date.strftime('%d/%m')} "
-            f"al {checkout_date.strftime('%d/%m')} (totale: €{total_price}) è stata inviata per l'approvazione."
-        )
-    except Exception as e:
-        logger.error("Failed to create modification request: %s", e)
-        msg = "C'è stato un problema nel processare la richiesta. Per favore contattaci direttamente."
-
     HISTORY.add(phone, "assistant", msg)
     await WA.send_text(phone, msg)
+
+
+async def _handle_host_handoff(phone: str, intent: dict, user_text: str, lang: str) -> None:
+    reason = (intent.get("reason") or "other").strip().lower()
+    details = (intent.get("details") or user_text).strip()
+    norm_phone = normalize_phone(phone)
+    free_days = CONFIG.get("booking", {}).get("cancellation_policy", {}).get("free_cancellation_days_before", 7)
+    ci_time = CONFIG.get("booking", {}).get("checkin_time", "15:00")
+    co_time = CONFIG.get("booking", {}).get("checkout_time", "10:00")
+
+    bookings: list[dict] = []
+    if reason in ("cancellation", "modification"):
+        try:
+            bookings = await _get_bnb_api().find_bookings_by_phone(norm_phone)
+        except BnbApiError as exc:
+            logger.error("find_bookings_by_phone failed for %s: %s", norm_phone, exc)
+
+    reason_labels = {
+        "cancellation": "Cancellazione",
+        "modification": "Modifica prenotazione",
+        "convention": "Amici / Convenzione",
+    }
+    host_lines = [
+        f"*Richiesta assistenza ospite ({reason_labels.get(reason, reason)})*",
+        f"• Telefono: +{norm_phone} (lingua: {lang.upper()})",
+        f"• Messaggio/dettagli: {details}",
+    ]
+    if reason in ("cancellation", "modification"):
+        if bookings:
+            host_lines.append("• Prenotazioni confermate trovate:")
+            for b in bookings:
+                mode_lbl = "Acconto 30%" if b.get("payMode") == "deposit" else "Totale 100%"
+                host_lines.append(
+                    f"  - {b.get('guestName', 'Ospite')}: {format_date_long(b['checkIn'], 'it')} ({ci_time}) → "
+                    f"{format_date_long(b['checkOut'], 'it')} ({co_time}), {b.get('guests')} ospiti, "
+                    f"{format_eur(int(b.get('totalCents', 0)))} ({mode_lbl}) [ID: {b.get('id')}]"
+                )
+        else:
+            host_lines.append("• Nessuna prenotazione confermata trovata con questo numero.")
+
+    await _notify_hosts("\n".join(host_lines))
+
+    if reason == "convention":
+        guest_msg = {
+            "it": "Grazie per avercelo segnalato! Ho girato subito la tua richiesta a Maria e Armando, che gestiscono direttamente le tariffe per amici e convenzioni: ti contatteranno al più presto.",
+            "en": "Thank you for letting us know! I've forwarded your request to our hosts Maria and Armando, who handle friends and convention rates directly — they will get in touch with you shortly.",
+            "es": "¡Gracias por avisarnos! He enviado tu solicitud a Maria y Armando, quienes gestionan directamente las tarifas para amigos y convenios; se pondrán en contacto contigo pronto.",
+            "fr": "Merci de nous l'avoir signalé ! J'ai transmis votre demande à Maria et Armando, qui gèrent directement les tarifs amis et conventions — ils vous contacteront très vite.",
+            "de": "Vielen Dank für den Hinweis! Ich habe Ihre Anfrage an unsere Gastgeber Maria und Armando weitergeleitet, die Freundschafts- und Sonderkonditionen direkt betreuen — sie melden sich bald bei Ihnen.",
+        }[lang]
+    else:
+        found_str = ""
+        if bookings:
+            b = bookings[0]
+            ci = format_date_long(b["checkIn"], lang)
+            co = format_date_long(b["checkOut"], lang)
+            found_str = f" ({ci} {ci_time} – {co} {co_time})"
+        guest_msg = {
+            "it": f"Ho inoltrato la tua richiesta{found_str} ai nostri host Maria e Armando, che ti contatteranno al più presto per gestirla direttamente.\n\nTi ricordo che la cancellazione è gratuita fino a *{free_days} giorni prima* del check-in.",
+            "en": f"I have forwarded your request{found_str} to our hosts Maria and Armando, who will contact you shortly to handle it directly.\n\nAs a reminder, cancellation is free up to *{free_days} days before* check-in.",
+            "es": f"He reenviado tu solicitud{found_str} a nuestros anfitriones Maria y Armando, quienes te contactarán pronto para gestionarla directamente.\n\nTe recordamos que la cancelación es gratuita hasta *{free_days} días antes* del check-in.",
+            "fr": f"J'ai transmis votre demande{found_str} à nos hôtes Maria et Armando, qui vous contacteront très vite pour la traiter directement.\n\nPour rappel, l'annulation est gratuite jusqu'à *{free_days} jours avant* le check-in.",
+            "de": f"Ich habe Ihre Anfrage{found_str} an unsere Gastgeber Maria und Armando weitergeleitet, die sich in Kürze direkt bei Ihnen melden.\n\nZur Erinnerung: Kostenlose Stornierung bis *{free_days} Tage vor* dem Check-in.",
+        }[lang]
+
+    HISTORY.add(phone, "assistant", guest_msg)
+    await WA.send_text(phone, guest_msg)
+
+
+@app.post("/internal/booking-event")
+async def booking_event(request: Request):
+    """Receive Stripe booking confirmation / conflict-refund notifications from bnb-roma."""
+    _verify_internal_secret(request)
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    event = data.get("event") if isinstance(data, dict) else None
+    booking = data.get("booking") if isinstance(data, dict) else None
+    if event not in ("confirmed", "conflict_refunded") or not isinstance(booking, dict):
+        raise HTTPException(status_code=400, detail="Invalid event or booking payload")
+
+    channel = booking.get("channel", "web")
+    channel_label = "WhatsApp" if channel == "whatsapp" else "Sito web"
+    guest_phone = (booking.get("guestPhone") or "").strip()
+    guest_name = booking.get("guestName", "Ospite")
+    guest_email = (booking.get("guestEmail") or "").strip()
+    ci_it = format_date_long(booking.get("checkIn", ""), "it")
+    co_it = format_date_long(booking.get("checkOut", ""), "it")
+    ci_time = CONFIG.get("booking", {}).get("checkin_time", "15:00")
+    co_time = CONFIG.get("booking", {}).get("checkout_time", "10:00")
+    total_s = format_eur(int(booking.get("totalCents", 0)))
+    paid_s = format_eur(int(booking.get("amountDueNowCents", 0)))
+    pay_lbl = "Acconto 30%" if booking.get("payMode") == "deposit" else "Totale 100%"
+
+    guest_notified = False
+    if event == "confirmed":
+        if channel == "whatsapp" and guest_phone:
+            guest_msg = _format_booking_confirmed_guest(booking)
+            await WA.send_text(guest_phone, guest_msg)
+            HISTORY.add(normalize_phone(guest_phone), "assistant", guest_msg)
+            guest_notified = True
+
+        host_lines = [
+            f"*Nuova prenotazione confermata ({channel_label})*",
+            f"• Ospite: {guest_name}",
+            f"• Telefono: {guest_phone or '—'}",
+        ]
+        if guest_email:
+            host_lines.append(f"• Email: {guest_email}")
+        host_lines += [
+            f"• Date: {ci_it} (dalle {ci_time}) → {co_it} (entro le {co_time})",
+            f"• Ospiti: {booking.get('guests', 1)}",
+            f"• Totale: {total_s} — Pagato: {paid_s} ({pay_lbl})",
+            f"• ID: {booking.get('id', '')}",
+        ]
+        hosts_notified = await _notify_hosts("\n".join(host_lines))
+    else:
+        if channel == "whatsapp" and guest_phone:
+            guest_msg = _format_conflict_refunded_guest(booking)
+            await WA.send_text(guest_phone, guest_msg)
+            HISTORY.add(normalize_phone(guest_phone), "assistant", guest_msg)
+            guest_notified = True
+
+        host_msg = (
+            f"*Conflitto prenotazione — rimborso Stripe automatico ({channel_label})*\n"
+            f"• Ospite: {guest_name} ({guest_phone or '—'})\n"
+            f"• Date: {ci_it} → {co_it}\n"
+            f"• Importo rimborsato: {paid_s} (totale {total_s})\n"
+            f"• ID: {booking.get('id', '')}"
+        )
+        hosts_notified = await _notify_hosts(host_msg)
+
+    return {
+        "ok": True,
+        "event": event,
+        "guest_notified": guest_notified,
+        "hosts_notified": hosts_notified,
+    }
 
 
 @app.post("/internal/send-reminders")
 async def trigger_reminders(request: Request):
     _verify_internal_secret(request)
-
-    cal = _get_calendar_client()
-    if cal is None:
-        return {"sent": 0, "error": "booking module disabled"}
-
-    sent = await send_reminders(CONFIG, cal._service, WA)
+    if not CONFIG.get("modules", {}).get("reminders", True):
+        return {"sent": 0, "error": "reminders module disabled"}
+    sent = await send_reminders(CONFIG, _get_bnb_api(), WA)
     return {"sent": sent}
 
 
 @app.post("/internal/reset-guest")
 async def reset_guest(request: Request):
-    """Flush conversation history and stale locks for a phone number.
-    Body: {"phone": "393331234567"}
-    """
+    """Flush conversation history, language, and pending preview for a phone number."""
     _verify_internal_secret(request)
-
     data = await request.json()
-    phone = data.get("phone", "")
+    phone = (data.get("phone") or "").strip()
     if not phone:
         raise HTTPException(status_code=400, detail="phone required")
-
-    cleaned = []
-
-    # 1. Clear conversation history
-    HISTORY._store.pop(phone, None) if hasattr(HISTORY, '_store') else None
-    r = _get_pending_payment_redis()
-    if r:
-        if r.delete(f"history:{phone}"):
-            cleaned.append("history")
-        # 2. Remove any range locks owned by this phone
-        for key in r.keys("range_lock:*"):
-            owner = r.get(key)
-            owner_str = owner.decode("utf-8") if isinstance(owner, bytes) else owner
-            if owner_str == phone:
-                r.delete(key)
-                cleaned.append(f"lock:{key.decode() if isinstance(key, bytes) else key}")
-        # 3. Clear pending modification/cancellation state
-        r.delete(f"pending_modification:{phone}")
-        r.delete(f"pending_cancellation:{phone}")
-        r.delete(f"guest_lang:{phone}")
-
+    cleaned = _clear_guest_state(phone)
     return {"phone": phone, "cleaned": cleaned}

@@ -1,95 +1,41 @@
 # Architecture Decisions
 
-Technical decisions made during development, with rationale. Written for hiring managers and developers who want to understand _why_, not just _what_.
+Technical decisions made during development, with rationale.
 
-## Claude over GPT for conversation
+## Delegate availability, pricing, payments & persistence to `bnb-roma`
 
-**Decision:** Use Anthropic Claude (Haiku) as the conversational AI.
+**Decision:** Remove Google Calendar (`modules/booking/calendar.py`), local pricing (`modules/booking/pricing.py`), and WhatsApp `OK/NO` approval (`modules/approval/workflow.py`). `bnb-roma` (Vercel + Neon Postgres + Stripe) is the single source of truth for availability, nightly pricing, cleaning fees, city tax, long-stay discounts, Stripe Checkout, and 48h reminders.
 
-**Why:** Claude follows system prompt instructions more reliably than GPT for structured output extraction. The bot needs to generate natural conversational responses AND emit structured JSON intents — Claude does this consistently without breaking the conversation flow. Haiku specifically because it's fast enough for real-time WhatsApp conversations (~300ms) and cheap enough for production use ($0.25/1M input tokens).
+**Why:** Maintaining parallel availability/pricing logic in two repos caused drift between website quotes and WhatsApp quotes, fragile Google Calendar freebusy/yellow-event state, and manual approval friction. Calling `bnb-roma` over authenticated HTTP guarantees identical quotes, atomic Postgres conflict prevention (`EXCLUDE USING gist`), and instant confirmation via Stripe.
 
-**Trade-off:** Vendor lock-in to Anthropic. Mitigated by keeping the AI module (`core/ai.py`) isolated — swapping to another provider requires changing one file.
+**Trade-off:** The bot depends on `bnb-roma` being reachable (`BNB_API_URL`). Mitigated by clean error handling (`BnbApiError`) so general Q&A continues working even if the backend is temporarily unreachable.
 
-## Intent extraction over function calling
+## Instant Stripe Checkout in chat + assisted host handoff
 
-**Decision:** Claude appends a JSON intent block to its natural language response, which the system extracts with regex. We don't use Claude's native tool_use/function calling.
+**Decision:** New bookings complete inside WhatsApp via `booking_preview` → guest chooses 100% (`stripe`) or 30% (`deposit`) → `booking_checkout` returns the Stripe Checkout URL directly in chat → `bnb-roma` calls `POST /internal/booking-event` on payment completion. Cancellations, modifications, and friends/military conventions route to `host_handoff`, which looks up existing bookings by phone, reminds the guest of the 7-day cancellation policy, and notifies Maria & Armando on WhatsApp.
 
-**Why:** Function calling forces a choice: either the model calls a tool OR responds conversationally. In a booking flow, we need both — the user sees a natural confirmation message while the system gets structured data to create the calendar event. By having Claude embed the intent in its response, we get the best of both worlds.
+**Why:** Standard bookings require zero host intervention while exceptions (refunds, date moves, special rates) benefit from human judgment with full booking context already attached.
 
-**Trade-off:** Regex-based extraction is more fragile than native function calling. Mitigated by using a strict pattern and handling parse failures gracefully (the message still reaches the user, the intent is just lost).
+## First-message language detection without forcing Italian
 
-## FastAPI over LangChain/LangGraph
+**Decision:** Detect guest language (IT/EN/ES/FR/DE) on the very first incoming message via a zero-dependency heuristic (`detect_language` in `core/ai.py`) and load `knowledge/{lang}.txt` immediately. When uncertain, pass `detected_lang=None` so the system prompt instructs the LLM to mirror the guest's language instead of forcing Italian.
 
-**Decision:** Plain FastAPI with direct Anthropic SDK calls. No LangChain, no LangGraph, no agent frameworks.
+**Why:** Previously, defaulting `guest_lang` to `"it"` injected `"Respond in this language code: it"` before any intent ran, causing English/Spanish/French/German guests to receive Italian replies on their first turn.
 
-**Why:** The bot has a clear request-response flow: message comes in → AI responds → intent is extracted → action is taken. There are no complex chains, no multi-step reasoning, no tool selection. Adding LangChain would add 15+ dependencies and abstractions for a problem that's solved by ~50 lines of direct API calls.
+## Single shared Redis client (chat state only)
 
-**Trade-off:** If the bot grows into a multi-agent system with complex routing, we'd need to add orchestration. For a single-purpose booking agent, direct API calls are simpler, faster, and easier to debug.
+**Decision:** Expose a single shared synchronous Redis client from `core/history.py` (`get_redis_client`) used exclusively for `history:*`, `guest_lang:*`, `msg_lock:*`, and `pending_preview:*`, with in-memory fallbacks for local development and tests.
 
-## Dual Redis/in-memory backend
+**Why:** Eliminates duplicate Redis connection pools and removes legacy `range_lock:*` / `approval:*` / `pending_modification:*` / `pending_cancellation:*` keys that belonged to the old Calendar/Approval workflow.
 
-**Decision:** Every stateful component (conversation history, message locks, pending payments, slot locks) has both a Redis implementation and an in-memory fallback.
+## Fail-closed constant-time internal auth
 
-**Why:** Redis is the right choice for production (persistence, TTL, shared state across workers). But requiring Redis for local development adds friction. The dual backend lets developers run `uvicorn core.main:app --reload` with zero setup — no Docker, no Redis, no infrastructure.
+**Decision:** All `/internal/*` endpoints (`/internal/booking-event`, `/internal/send-reminders`, `/internal/reset-guest`) require exact `X-Internal-Secret` equality verified with `hmac.compare_digest`, failing closed with `403` when `INTERNAL_SECRET` is empty, missing, or mismatched.
 
-**How:** `history.py` pings Redis on startup. If available, uses `RedisHistory`. If not, falls back to `InMemoryHistory`. Same interface, transparent to the rest of the codebase.
+**Why:** Replaces legacy prefix-matching and guarantees unauthenticated callers cannot trigger WhatsApp notifications, reminders, or state resets.
 
-## YAML config over database
+## Intent extraction over function calling & plain FastAPI
 
-**Decision:** Client configuration lives in `config.yaml` and `knowledge/client.txt`, not in a database.
+**Decision:** Keep plain FastAPI with direct LLM SDK calls and single-line JSON intent extraction at the end of conversational replies (no LangChain/LangGraph).
 
-**Why:** This bot serves one business at a time. A database adds complexity (migrations, connection pooling, ORM) for a problem that's solved by a YAML file. New clients are onboarded by editing two text files — no admin panel needed, no database setup.
-
-**Trade-off:** Multi-tenant support would require a database. If this evolves into a SaaS platform serving multiple businesses, the config system would need to be rewritten. For now, YAML is the right level of complexity.
-
-## Dynamic system prompt with pre-calculated dates
-
-**Decision:** The system prompt is rebuilt on every request, injecting today's date and the next 5 available booking dates.
-
-**Why:** LLMs are bad at date math. If you tell Claude "booking days are Monday, Wednesday, Friday" and today is Thursday, it might suggest Saturday. By pre-calculating the next available dates and injecting them into the prompt, we eliminate date hallucination entirely.
-
-**Trade-off:** The system prompt is slightly longer (~200 tokens more). Worth it for 100% date accuracy.
-
-## Per-phone message locking
-
-**Decision:** Each phone number has a lock (Redis or in-memory) that prevents concurrent message processing.
-
-**Why:** WhatsApp can deliver multiple messages from the same user in rapid succession (e.g., user sends "book" and "tomorrow" within 1 second). Without locking, both messages would be processed simultaneously, potentially creating duplicate bookings or corrupted conversation state.
-
-**Trade-off:** Messages from the same user are processed sequentially, adding ~50ms latency for burst messages. Acceptable for a chat interface.
-
-## Mercado Pago as optional module
-
-**Decision:** Payment integration is a module that can be enabled/disabled via config.
-
-**Why:** Not every business needs online payments with their booking system. Many professionals (especially in Latin America) prefer to collect payment in person. Making it optional keeps the core booking flow simple while allowing payment when needed.
-
-## Dual-state Calendar events (Yellow/Green)
-
-**Decision:** Booking requests instantly create a YELLOW (colorId: 5) event on Google Calendar. It turns GREEN (colorId: 10) only when the owner replies "OK". If they reply "NO", the event is deleted.
-
-**Why:** Owners need immediate visibility of pending requests directly in their native Calendar app before even checking WhatsApp. By creating the event immediately in a "pending" color, the Google Calendar `freebusy` query automatically blocks those dates from other guests, relying on Google as the source of truth rather than solely depending on temporary Redis locks.
-
-**Trade-off:** The calendar shows provisional data, but the color-coding (Yellow=Pending, Green=Confirmed) prevents confusion.
-
-## Synchronous Redis for Approval Workflow
-
-**Decision:** The `modules/approval/workflow.py` uses the standard synchronous `redis` client without `await`, matching the rest of the app (`core/main.py`, `modules/booking/calendar.py`).
-
-**Why:** Mixing synchronous Redis instances (from `import redis`) with asynchronous `await redis_client.set()` calls causes a `TypeError: 'bool' object can't be awaited` in ASGI apps (like FastAPI/Uvicorn), leading to 500 Internal Server Errors. Sticking to a strictly synchronous Redis client across all modules prevents this completely.
-
-**Trade-off:** Minimal performance hit from blocking I/O on Redis operations compared to async, but since Redis operations are sub-millisecond, it's negligible compared to the stability gain.
-
-## Unified Availability Source of Truth (Google Calendar + Redis Locks)
-
-**Decision:** `_get_free_ranges` (used by the LLM to propose available dates) and `is_range_available` (used to validate booking requests) must both check the same unified availability sources: Google Calendar `freebusy` queries AND Redis soft locks (`range_lock:*`).
-
-**Why:** If `_get_free_ranges` checks only Google Calendar while `is_range_available` checks both Calendar and Redis locks, the bot will suggest "free dates" to users that are actually locked by pending requests. When the user tries to book those suggested dates, `is_range_available` rejects them, causing confusing booking loops and contradictions. Also, Redis soft locks must carry a 24h TTL and store the requester phone as owner; legacy locks with no TTL (`-1`) or static owner (`"1"`) become immortal in persistent hosted environments (like Render) and block dates permanently unless explicitly wiped.
-
-**Trade-off:** Slightly more computation in `_get_free_ranges` to scan Redis keys, but operations are sub-millisecond and eliminate availability hallucinations and conversation loops.
-
-## Prefix Matching for Internal Secrets in Hosted Environments
-
-**Decision:** Operational and diagnostic endpoints (`/debug/state`, `/debug/reset`) protected by `INTERNAL_SECRET` allow prefix matching (or safe ASCII alphanumeric prefixes) rather than strict full-string equality.
-
-**Why:** Secrets containing special characters (like `$` or `£`) are frequently corrupted or truncated by shell variable substitution or browser URL encoding/decoding on hosted platforms like Render. Allowing prefix matching on a strong alphanumeric stem prevents 403 authorization failures during live debugging without compromising security.
+**Why:** The receptionist flow is a clean request-response pipeline. Direct SDK calls keep cold starts fast, dependencies minimal, and debugging transparent.

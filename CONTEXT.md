@@ -2,74 +2,55 @@
 
 ## What it does
 
-**WhatsApp AI Receptionist** is a Python/FastAPI service that acts as a virtual receptionist for service businesses (dentists, salons, physiotherapists, etc.) over WhatsApp.
+**WhatsApp AI Receptionist** is a lightweight Python/FastAPI service that acts as the WhatsApp receptionist ("Giulia") for **B&B Roma**, backed by the [bnb-roma](https://github.com/nuno80/bnb-roma) Next.js + Neon Postgres + Stripe backend.
 
-Clients message on WhatsApp; the bot:
+Guests message on WhatsApp; the bot:
 
-1. **Answers questions** using a free-text knowledge base (`knowledge/client.txt`) and business config.
-2. **Books, cancels, and reschedules** appointments against **Google Calendar** (real-time availability + slot locking).
-3. **Transcribes voice notes** via OpenAI Whisper so audio works like text.
-4. **Sends reminders** (typically 24h before) via WhatsApp when enabled.
-5. **Optionally collects payment** through Mercado Pago (checkout link + payment webhook).
-
-Configuration is **YAML + text**, not a database: onboard a business by editing `config.yaml` and `knowledge/client.txt`. Modules (booking, payments, reminders) can be toggled in config.
+1. **Detects language from message 1** (IT/EN/ES/FR/DE) and answers questions using `knowledge/{lang}.txt`.
+2. **Checks real-time availability & quotes** against `bnb-roma` (`GET /api/availability`, `POST /api/internal/quote`) so prices, cleaning fees, city tax, long-stay discounts (≥7 nights), and 30% deposits match the website identically.
+3. **Sends Stripe Checkout links directly in chat** via `POST /api/internal/bookings` (`payMode: "stripe" | "deposit"`), with instant confirmation once paid.
+4. **Receives Stripe confirmation/conflict events** from `bnb-roma` on `POST /internal/booking-event`, confirming WhatsApp guests and notifying hosts (Maria & Armando) for both WhatsApp and Web bookings.
+5. **Routes exceptions to hosts (`host_handoff`)**: cancellations, date modifications (with Postgres booking lookup by phone + 7-day policy reminder), and friends/military conventions notify Maria & Armando on WhatsApp.
+6. **Sends 48h check-in reminders** via `POST /internal/send-reminders`, querying due bookings from `bnb-roma` Postgres and calling `mark-sent` to prevent double sends.
+7. **Transcribes voice notes** via OpenAI Whisper.
 
 ### High-level message flow
 
-```
+```text
 WhatsApp message
-    → FastAPI /webhook (HMAC signature check)
-    → optional audio transcription
-    → per-phone lock (no concurrent double-processing)
-    → conversation history (Redis or in-memory)
-    → Claude (Haiku) reply + embedded JSON intent
-    → intent routing (book / cancel / modify / chat)
-    → Google Calendar / Mercado Pago as needed
+    → FastAPI /webhook (HMAC-SHA256 signature check)
+    → optional audio transcription (Whisper)
+    → host-only RESET (scoped to requester's chat state)
+    → per-phone lock (msg_lock:*)
+    → first-message language detection + knowledge/{lang}.txt
+    → live free ranges from bnb-roma (GET /api/availability)
+    → LLM reply + embedded single-line JSON intent
+    → intent routing:
+        • booking_preview  → bnb-roma /api/internal/quote → localized recap (100% vs 30%)
+        • booking_checkout → bnb-roma /api/internal/bookings → Stripe Checkout link in chat
+        • host_handoff     → optional phone lookup + policy reminder + notify Maria & Armando
     → reply via WhatsApp Cloud API
 ```
 
 ### HTTP endpoints
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| `GET` | `/` | Health check |
-| `GET` | `/webhook` | Meta WhatsApp webhook verification |
-| `POST` | `/webhook` | Incoming WhatsApp messages |
-| `POST` | `/payments/webhook` | Mercado Pago payment notifications |
-| `POST` | `/internal/send-reminders` | Trigger reminders (cron / Railway) |
-| `GET` | `/debug/state` | Diagnostic endpoint: inspect Redis locks, calendar events, and free ranges (protected by `INTERNAL_SECRET`) |
-| `GET` | `/debug/reset` | Operational endpoint: wipe all test locks, approvals, and history in Redis (protected by `INTERNAL_SECRET`) |
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `GET` | `/` | Public | Health check |
+| `GET` | `/webhook` | `WHATSAPP_VERIFY_TOKEN` | Meta WhatsApp webhook verification |
+| `POST` | `/webhook` | `X-Hub-Signature-256` | Incoming WhatsApp messages |
+| `POST` | `/internal/booking-event` | `X-Internal-Secret` | Stripe `confirmed` / `conflict_refunded` callback from `bnb-roma` |
+| `POST` | `/internal/send-reminders` | `X-Internal-Secret` | Dispatch 48h multilingual reminders from `bnb-roma` Postgres |
+| `POST` | `/internal/reset-guest` | `X-Internal-Secret` | Flush `history:*`, `guest_lang:*`, `pending_preview:*` for a phone |
 
 ### Stack
 
-- **Runtime:** Python 3.12+, FastAPI, Uvicorn  
-- **AI:** Anthropic Claude Haiku (`core/ai.py`) for chat + structured intent in the reply  
-- **Messaging:** WhatsApp Cloud API (Meta Graph API)  
-- **Calendar:** Google Calendar API (service account)  
-- **State:** Redis when available; in-memory fallback for local dev  
-- **Payments (optional):** Mercado Pago SDK  
-- **Voice:** OpenAI Whisper  
-- **Deploy:** Railway (`railway.toml`) or any host that runs Uvicorn  
-
-Design choices and trade-offs are documented in `DECISIONS.md` (no LangChain, intent-in-reply vs tool calling, YAML vs DB, dual Redis/memory backends, etc.).
-
----
-
-## How it is structured
-
-The real application lives under this repo root (folder `whatsapp-ai-receptionist/` if your workspace parent wraps the clone).
-
-Architecture is intentionally **small and direct**:
-
-- **`core/`** — app entrypoint, AI, WhatsApp, history, transcription, phone helpers  
-- **`config/`** — load `config.yaml` with `${ENV_VAR}` substitution  
-- **`modules/`** — optional product features (booking, payments)  
-- **`reminders/`** — scheduled reminder sender  
-- **`knowledge/`** — business knowledge base for the AI  
-- **`tests/`** — pytest suite for webhooks, AI, calendar, payments, etc.  
-- **Root config/docs** — `config.yaml`, `requirements.txt`, README, deploy/CI  
-
-Feature flags in `config.yaml` under `modules:` gate booking, payments, and reminders without code changes.
+- **Runtime:** Python 3.11+, FastAPI, Uvicorn (deployed on Render)
+- **AI:** Anthropic Claude or OpenAI-compatible provider (Groq / NVIDIA NIM) via `core/ai.py`
+- **Backend integration:** `core/bnb_api.py` (`httpx.AsyncClient` → `bnb-roma` on Vercel + Neon Postgres)
+- **Messaging:** WhatsApp Cloud API (Meta Graph API v22.0)
+- **State:** Single shared Redis client (`core/history.py`) for `history:*`, `guest_lang:*`, `msg_lock:*`, `pending_preview:*`; in-memory fallback for local dev/tests
+- **Voice:** OpenAI Whisper (`core/transcribe.py`)
 
 ---
 
@@ -78,104 +59,37 @@ Feature flags in `config.yaml` under `modules:` gate booking, payments, and remi
 ### `core/` — application heart
 
 | File | Role |
-|------|------|
-| `main.py` | FastAPI app: webhooks, message processing, intent routing (book/cancel/modify), pending state (modifications, cancellations, payments), message locks |
-| `ai.py` | Claude client, system prompt (config + knowledge + pre-calculated dates), chat replies, regex extraction of booking intent JSON |
-| `whatsapp.py` | WhatsApp Cloud API client (send text, download media) + webhook HMAC validation |
-| `history.py` | Per-phone conversation history (`RedisHistory` / `InMemoryHistory`, capped message window) |
+|---|---|
+| `main.py` | FastAPI app: Meta webhook, message lock, intent routing (`booking_preview`, `booking_checkout`, `host_handoff`), `/internal/booking-event`, `/internal/send-reminders`, `/internal/reset-guest` |
+| `bnb_api.py` | Async `httpx` client for `bnb-roma` (`/api/availability`, `/api/internal/quote`, `/api/internal/bookings`, `/api/internal/reminders/*`) + `compute_free_ranges`, `format_date_long`, `format_eur` |
+| `ai.py` | LLM client, first-message `detect_language`, system prompt builder, regex JSON intent extraction |
+| `history.py` | Single shared Redis client (`get_redis_client`) + per-phone conversation history (`RedisHistory` / `InMemoryHistory`) |
+| `whatsapp.py` | WhatsApp Cloud API client (`send_text`, `download_media`) + webhook HMAC validation |
 | `transcribe.py` | Audio → text via Whisper |
-| `phone.py` | Phone number normalization for WhatsApp API |
-| `__init__.py` | Package marker |
+| `phone.py` | E.164 phone normalization (matches `bnb-roma` normalization) |
 
-### `config/` — configuration loading
-
-| File | Role |
-|------|------|
-| `loader.py` | Reads `config.yaml`, recursively substitutes `${VAR}` from environment, raises `ConfigError` if missing |
-| `__init__.py` | Package marker |
-
-Root **`config.yaml`** (not inside this package) holds the live business settings: client name/timezone, module toggles, WhatsApp IDs, booking hours/services/locations/policy, payments sandbox, reminder template.
-
-### `modules/` — optional feature modules
-
-#### `modules/booking/`
+### `config/`
 
 | File | Role |
-|------|------|
-| `calendar.py` | `CalendarClient`: Google Calendar CRUD, free slots, slot locking (Redis/memory), find events by phone |
-| `__init__.py` | Package marker |
-
-#### `modules/payments/`
-
-| File | Role |
-|------|------|
-| `mercadopago.py` | Mercado Pago preference/checkout creation, webhook signature validation |
-| `__init__.py` | Package marker |
+|---|---|
+| `loader.py` | Loads `config.yaml` with recursive `${ENV_VAR}` substitution |
 
 ### `reminders/`
 
 | File | Role |
-|------|------|
-| `scheduler.py` | Loads tomorrow’s calendar events and sends WhatsApp reminders from the configured template |
-| `__init__.py` | Package marker |
-
-Triggered by authenticated `POST /internal/send-reminders` (e.g. external cron).
+|---|---|
+| `scheduler.py` | Queries `bnb-roma` `/api/internal/reminders/due`, sends localized IT/EN/ES/FR/DE reminders, marks sent via `/api/internal/reminders/{id}/mark-sent` |
 
 ### `knowledge/`
 
-| File | Role |
-|------|------|
-| `client.txt` | Free-text business knowledge (services, professional bio, locations, FAQs). Injected into the AI system prompt |
+Free-text B&B knowledge base in 5 languages (`it.txt`, `en.txt`, `es.txt`, `fr.txt`, `de.txt`) including room info, directions, check-in/check-out (15:00 / 10:00), cancellation policy (7 days), and friends/conventions note.
 
 ### `tests/`
 
-Pytest suite (`pytest.ini` at root). Includes:
-
-- `conftest.py` — shared fixtures  
-- `test_main.py` — webhook / routing  
-- `test_ai.py` — AI / intent  
-- `test_whatsapp.py`, `test_history.py`, `test_phone.py`, `test_config.py`  
-- `test_calendar.py`, `test_reminders.py`  
-- `test_mercadopago.py`, `test_payment_webhook.py`  
-
 Run: `pytest tests/ -v`
 
-### `public/`
-
-| Path | Role |
-|------|------|
-| `screenshots/` | README demo images (booking and cancel flows) |
-
-### `.github/workflows/`
-
-| File | Role |
-|------|------|
-| `tests.yml` | CI test workflow |
-| `release.yml` | Release workflow |
-
-### Root files (repo root)
-
-| File | Role |
-|------|------|
-| `config.yaml` | Per-business configuration |
-| `requirements.txt` | Python dependencies |
-| `pytest.ini` | Pytest settings |
-| `railway.toml` | Railway deploy config |
-| `.env.example` | Environment variable template (API keys, tokens, Redis, Google, MP) |
-| `README.md` | Product overview, setup, architecture, deploy |
-| `DECISIONS.md` | Architecture decision records |
-| `LICENSE` | MIT |
-| `.gitignore` | Git ignore rules |
-| `contect.md` | This context summary |
-
----
-
-## Mental model for contributors
-
-1. **Inbound path** always hits `core/main.py` webhooks.  
-2. **Conversation quality** is driven by `core/ai.py` + `knowledge/client.txt` + `config.yaml`.  
-3. **Side effects** (calendar, payments, reminders) live under `modules/` and `reminders/`, enabled by config flags.  
-4. **State** prefers Redis in production; everything important degrades to in-memory for local runs.  
-5. **No heavy agent framework** — keep changes plain FastAPI + direct SDK calls unless complexity truly requires more.
-
-For deeper “why”, read `DECISIONS.md`. For setup and env vars, read `README.md` and `.env.example`.
+- `test_bnb_api.py` — `bnb-roma` HTTP client, free-range calculation, date/currency formatters
+- `test_main.py` — webhook, first-message language detection, `booking_preview`, `booking_checkout`, `host_handoff`, `/internal/booking-event`, `/internal/send-reminders`, fail-closed `403` security
+- `test_ai.py`, `test_ai_stay.py` — `detect_language`, prompt instructions, intent extraction, knowledge coverage
+- `test_reminders.py` — 5-language Postgres reminders & idempotent `mark_reminder_sent`
+- `test_config.py`, `test_history.py`, `test_phone.py`, `test_whatsapp.py`
