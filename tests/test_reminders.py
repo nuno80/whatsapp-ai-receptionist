@@ -1,110 +1,93 @@
 import pytest
-from datetime import datetime, timedelta
-import pytz
 from unittest.mock import AsyncMock, MagicMock
-from reminders.scheduler import (
-    extract_phone_from_description,
-    extract_language_from_description,
-    format_reminder_message,
-    send_reminders,
-)
+
+from reminders.scheduler import format_reminder_message, send_reminders
 
 
-def make_mock_event(summary, description, start_datetime, location="456 Oak Avenue, Springfield"):
-    return {
-        "summary": summary,
-        "description": description,
-        "location": location,
-        "start": {"dateTime": start_datetime},
+@pytest.mark.parametrize("locale,expected_month,expected_word", [
+    ("it", "10 giugno 2026", "Promemoria"),
+    ("en", "10 June 2026", "Reminder"),
+    ("es", "10 de junio de 2026", "Recordatorio"),
+    ("fr", "10 juin 2026", "Rappel"),
+    ("de", "10. Juni 2026", "Erinnerung"),
+])
+def test_format_reminder_message_all_five_languages(locale, expected_month, expected_word):
+    booking = {
+        "id": "b-1",
+        "locale": locale,
+        "checkIn": "2026-06-10",
+        "checkOut": "2026-06-13",
+        "guestName": "Alex",
+        "guestPhone": "393331234567",
     }
-
-
-def test_extract_phone_from_description():
-    desc = "Service: Stay\nPrice: $150\nPhone: +5491112345678\nPolicy: 24 hours"
-    assert extract_phone_from_description(desc) == "+5491112345678"
-
-def test_extract_language_from_description():
-    desc = "Phone: +123\nLanguage: EN\nGuests: 2"
-    assert extract_language_from_description(desc) == "en"
-
-def test_extract_language_default():
-    assert extract_language_from_description("Phone: +123") == "it"
-
-
-def test_extract_phone_missing():
-    assert extract_phone_from_description("No phone here") is None
-
-
-def test_format_reminder_message():
-    event = make_mock_event(
-        "Stay - Jane",
-        "Phone: 5491112345678",
-        "2026-03-17T15:00:00+01:00",
-    )
-    msg = format_reminder_message(event, "en")
+    msg = format_reminder_message(booking, {"booking": {"checkin_time": "15:00", "checkout_time": "10:00"}})
+    assert expected_month in msg
+    assert expected_word in msg
     assert "15:00" in msg
-    assert "directions" in msg
-
-    msg_it = format_reminder_message(event, "it")
-    assert "15:00" in msg_it
-    assert "indicazioni" in msg_it
+    assert "10:00" in msg
+    assert "Alex" in msg
 
 
 @pytest.mark.asyncio
-async def test_send_reminders_sends_message_for_each_event():
+async def test_send_reminders_sends_and_marks_sent():
     config = {
-        "client": {"timezone": "Europe/Rome"},
-        "booking": {"calendar_id": "test@calendar"},
+        "booking": {"checkin_time": "15:00", "checkout_time": "10:00"},
         "reminders": {"hours_before": 48},
     }
+    bnb_api = MagicMock()
+    bnb_api.get_due_reminders = AsyncMock(return_value=[
+        {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "locale": "en",
+            "checkIn": "2026-06-10",
+            "checkOut": "2026-06-13",
+            "guestName": "Jane",
+            "guestPhone": "447700900123",
+        },
+        {
+            "id": "22222222-2222-2222-2222-222222222222",
+            "locale": "it",
+            "checkIn": "2026-06-11",
+            "checkOut": "2026-06-14",
+            "guestName": "No Phone",
+            "guestPhone": "",
+        },
+    ])
+    bnb_api.mark_reminder_sent = AsyncMock(return_value={"ok": True, "alreadySent": False})
 
-    mock_service = MagicMock()
-    tz = pytz.timezone("Europe/Rome")
-    start_dt = datetime.now(tz) + timedelta(hours=24)
+    wa = MagicMock()
+    wa.send_text = AsyncMock()
 
-    mock_service.events().list().execute.return_value = {
-        "items": [
-            make_mock_event(
-                "Stay - Jane",
-                "Phone: 5491112345678\nLanguage: en",
-                start_dt.isoformat(),
-            )
-        ]
-    }
+    sent = await send_reminders(config, bnb_api, wa)
 
-    mock_wa = MagicMock()
-    mock_wa.send_text = AsyncMock()
-
-    count = await send_reminders(config, mock_service, mock_wa)
-    assert count == 1
-    mock_wa.send_text.assert_called_once()
-    call_phone = mock_wa.send_text.call_args[0][0]
-    call_msg = mock_wa.send_text.call_args[0][1]
-    assert call_phone == "5491112345678"
-    assert "directions" in call_msg
+    assert sent == 1
+    bnb_api.get_due_reminders.assert_awaited_once_with(hours=48)
+    wa.send_text.assert_awaited_once()
+    assert wa.send_text.call_args.args[0] == "447700900123"
+    assert "10 June 2026" in wa.send_text.call_args.args[1]
+    bnb_api.mark_reminder_sent.assert_awaited_once_with("11111111-1111-1111-1111-111111111111")
 
 
 @pytest.mark.asyncio
-async def test_send_reminders_skips_event_without_phone():
-    config = {
-        "client": {"timezone": "Europe/Rome"},
-        "booking": {"calendar_id": "test@calendar"},
-        "reminders": {"hours_before": 48},
-    }
+async def test_send_reminders_does_not_mark_sent_when_whatsapp_fails():
+    config = {"reminders": {"hours_before": 48}}
+    bnb_api = MagicMock()
+    bnb_api.get_due_reminders = AsyncMock(return_value=[
+        {
+            "id": "33333333-3333-3333-3333-333333333333",
+            "locale": "it",
+            "checkIn": "2026-06-10",
+            "checkOut": "2026-06-13",
+            "guestName": "Mario",
+            "guestPhone": "393331234567",
+        }
+    ])
+    bnb_api.mark_reminder_sent = AsyncMock()
 
-    mock_service = MagicMock()
-    tz = pytz.timezone("Europe/Rome")
-    start_dt = datetime.now(tz) + timedelta(hours=24)
+    wa = MagicMock()
+    wa.send_text = AsyncMock(side_effect=RuntimeError("network error"))
 
-    mock_service.events().list().execute.return_value = {
-        "items": [
-            make_mock_event("Stay - OTA", "OTA booking, no phone", start_dt.isoformat())
-        ]
-    }
+    sent = await send_reminders(config, bnb_api, wa)
 
-    mock_wa = MagicMock()
-    mock_wa.send_text = AsyncMock()
-
-    count = await send_reminders(config, mock_service, mock_wa)
-    assert count == 0
-    mock_wa.send_text.assert_not_called()
+    assert sent == 0
+    bnb_api.mark_reminder_sent.assert_not_awaited()
