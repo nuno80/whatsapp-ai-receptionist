@@ -1,21 +1,57 @@
 import hashlib
 import hmac
 import logging
+import re
+from urllib.parse import urlparse
+
 import httpx
+
 from core.phone import normalize_phone
 
 logger = logging.getLogger(__name__)
 
 WA_API_VERSION = "v22.0"
 WA_API_BASE = f"https://graph.facebook.com/{WA_API_VERSION}"
+MAX_TEXT_LENGTH = 4096
+MAX_MEDIA_BYTES = 16 * 1024 * 1024
+
+_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ALLOWED_MEDIA_HOSTS = ("fbsbx.com", "facebook.com", "whatsapp.net")
 
 
 def validate_webhook_signature(body: bytes, signature: str, app_secret: str) -> bool:
-    """Validate Meta webhook HMAC-SHA256 signature."""
-    if not signature.startswith("sha256="):
+    """Validate Meta webhook HMAC-SHA256 signature (fail-closed if app_secret is empty)."""
+    if not app_secret or not signature or not signature.startswith("sha256="):
         return False
     expected = "sha256=" + hmac.new(app_secret.encode(), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature)
+
+
+def _split_text(text: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = max(window.rfind("\n\n"), window.rfind("\n"), window.rfind(" "))
+        if cut <= 0:
+            cut = limit
+        chunk = rest[:cut].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        rest = rest[cut:].lstrip()
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+def _is_allowed_media_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in _ALLOWED_MEDIA_HOSTS)
 
 
 class WhatsAppClient:
@@ -28,26 +64,72 @@ class WhatsAppClient:
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self._token}"}
 
-    async def send_text(self, to: str, text: str) -> None:
-        to = normalize_phone(to)
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def _post_message(self, payload: dict) -> None:
         url = f"{WA_API_BASE}/{self._phone_number_id}/messages"
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": to,
-            "type": "text",
-            "text": {"body": text},
-        }
         resp = await self._client.post(url, json=payload, headers=self._headers)
         if not resp.is_success:
             logger.error("WhatsApp send error %s: %s", resp.status_code, resp.text)
+            resp.raise_for_status()
+
+    async def send_text(self, to: str, text: str) -> None:
+        to = normalize_phone(to)
+        for chunk in _split_text(text):
+            await self._post_message({
+                "messaging_product": "whatsapp",
+                "to": to,
+                "type": "text",
+                "text": {"body": chunk},
+            })
+
+    async def send_template(
+        self,
+        to: str,
+        template_name: str,
+        language_code: str = "it",
+        body_params: list[str] | None = None,
+    ) -> None:
+        to = normalize_phone(to)
+        template: dict = {
+            "name": template_name,
+            "language": {"code": language_code},
+        }
+        if body_params:
+            template["components"] = [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": str(p)} for p in body_params],
+                }
+            ]
+        await self._post_message({
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "template",
+            "template": template,
+        })
 
     async def download_media(self, media_id: str) -> tuple[bytes, str]:
+        if not isinstance(media_id, str) or not _MEDIA_ID_RE.fullmatch(media_id):
+            raise ValueError("Invalid media_id")
         url = f"{WA_API_BASE}/{media_id}"
         resp = await self._client.get(url, headers=self._headers)
         resp.raise_for_status()
         data = resp.json()
-        download_url = data["url"]
+        download_url = data.get("url")
+        if not isinstance(download_url, str) or not _is_allowed_media_url(download_url):
+            raise ValueError(f"Disallowed media download URL: {download_url!r}")
         mime_type = data.get("mime_type", "audio/ogg")
-        media_resp = await self._client.get(download_url, headers=self._headers)
-        media_resp.raise_for_status()
-        return media_resp.content, mime_type
+
+        buf = bytearray()
+        async with self._client.stream("GET", download_url, headers=self._headers) as media_resp:
+            media_resp.raise_for_status()
+            content_length = media_resp.headers.get("content-length")
+            if content_length is not None and content_length.isdigit() and int(content_length) > MAX_MEDIA_BYTES:
+                raise ValueError(f"Media exceeds max size ({MAX_MEDIA_BYTES} bytes)")
+            async for chunk in media_resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > MAX_MEDIA_BYTES:
+                    raise ValueError(f"Media exceeds max size ({MAX_MEDIA_BYTES} bytes)")
+        return bytes(buf), mime_type

@@ -51,13 +51,16 @@ def _post_message_from(phone: str, text: str):
 
 
 @pytest.fixture()
-def isolated_env(mocker):
+def isolated_env(mocker, monkeypatch):
+    monkeypatch.delenv("WA_TEMPLATE_HOST_NOTIFY", raising=False)
+    monkeypatch.delenv("WA_TEMPLATE_REMINDER", raising=False)
     mocker.patch("core.main.CONFIG", _test_config())
     mocker.patch("core.main.HISTORY", InMemoryHistory())
     mocker.patch("core.main._get_redis", return_value=None)
     mocker.patch("core.main._guest_langs", {})
     mocker.patch("core.main._pending_previews", {})
     mocker.patch("core.main._message_locks", {})
+    mocker.patch("core.main._reminder_locks", {})
     mocker.patch("core.main.VERIFY_TOKEN", "mytoken")
     mocker.patch("core.main.validate_webhook_signature", return_value=True)
     bnb_api = mocker.MagicMock()
@@ -454,3 +457,136 @@ def test_whatsapp_reset_blocked_for_non_host_and_scoped_for_host(mocker, isolate
     resp_host = _post_message_from("393392937505", "RESET")
     assert resp_host.status_code == 200
     assert "[SYSTEM]" in wa_send.call_args.args[1]
+
+
+def test_llm_error_sends_polite_fallback_instead_of_500(mocker, isolated_env):
+    _, wa_send = isolated_env
+    mocker.patch("core.main.get_ai_response", side_effect=RuntimeError("LLM timeout"))
+
+    resp = _post_message_from("447700900123", "Hello, is the room available?")
+    assert resp.status_code == 200
+    wa_send.assert_awaited_once()
+    assert "temporary technical issue" in wa_send.call_args.args[1].lower()
+
+
+def test_booking_event_isolates_guest_and_history_errors_from_host_notify(mocker, isolated_env):
+    _, wa_send = isolated_env
+    mocker.patch("core.main.INTERNAL_SECRET", "exact-secret")
+    payload = {
+        "event": "confirmed",
+        "booking": {
+            "id": "b-iso-1",
+            "locale": "it",
+            "channel": "whatsapp",
+            "checkIn": "2026-08-05",
+            "checkOut": "2026-08-08",
+            "guests": 2,
+            "guestName": "Mario Rossi",
+            "guestPhone": "393331234567",
+            "guestEmail": "",
+            "payMode": "stripe",
+            "totalCents": 30000,
+            "amountDueNowCents": 30000,
+        },
+    }
+
+    # Case 1: guest WA fails, 1st host succeeds, 2nd host fails
+    wa_send.side_effect = [RuntimeError("guest failed"), None, RuntimeError("host 2 failed")]
+    resp = client.post("/internal/booking-event", json=payload, headers={"X-Internal-Secret": "exact-secret"})
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "event": "confirmed", "guest_notified": False, "hosts_notified": 1}
+
+    # Case 2: guest WA succeeds, HISTORY.add fails -> guest_notified True and both hosts notified
+    wa_send.side_effect = None
+    mocker.patch("core.main.HISTORY.add", side_effect=RuntimeError("redis down"))
+    resp2 = client.post("/internal/booking-event", json=payload, headers={"X-Internal-Secret": "exact-secret"})
+    assert resp2.status_code == 200
+    assert resp2.json() == {"ok": True, "event": "confirmed", "guest_notified": True, "hosts_notified": 2}
+
+
+def test_notify_hosts_uses_meta_template_when_configured(mocker, isolated_env, monkeypatch):
+    _, wa_send = isolated_env
+    monkeypatch.setenv("WA_TEMPLATE_HOST_NOTIFY", "host_booking_alert")
+    mocker.patch("core.main.INTERNAL_SECRET", "exact-secret")
+    wa_tmpl = mocker.patch("core.main.WA.send_template", new_callable=mocker.AsyncMock)
+
+    payload = {
+        "event": "confirmed",
+        "booking": {
+            "id": "b-tmpl-1",
+            "locale": "it",
+            "channel": "web",
+            "checkIn": "2026-08-10",
+            "checkOut": "2026-08-12",
+            "guests": 2,
+            "guestName": "Giulia Bianchi",
+            "guestPhone": "393339999999",
+            "guestEmail": "giulia@example.com",
+            "payMode": "stripe",
+            "totalCents": 30000,
+            "amountDueNowCents": 30000,
+        },
+    }
+    resp = client.post("/internal/booking-event", json=payload, headers={"X-Internal-Secret": "exact-secret"})
+    assert resp.status_code == 200
+    assert resp.json()["hosts_notified"] == 2
+    assert wa_tmpl.await_count == 2
+    assert wa_send.await_count == 0
+    first_call = wa_tmpl.call_args_list[0]
+    assert first_call.args[1] == "host_booking_alert"
+    assert "\n" not in first_call.kwargs["body_params"][0]
+
+
+def test_send_reminders_skips_when_anti_overlap_lock_is_held(mocker, isolated_env):
+    import time as time_mod
+
+    bnb_api, _ = isolated_env
+    mocker.patch("core.main.INTERNAL_SECRET", "exact-secret")
+    mocker.patch("core.main._reminder_locks", {"reminders": time_mod.time() + 120})
+
+    resp = client.post("/internal/send-reminders", headers={"X-Internal-Secret": "exact-secret"})
+    assert resp.status_code == 200
+    assert resp.json() == {"sent": 0, "skipped": True}
+    bnb_api.get_due_reminders.assert_not_awaited()
+
+
+def test_redis_blip_in_webhook_helpers_falls_back_without_500(mocker, isolated_env):
+    from redis.exceptions import RedisError
+
+    _, wa_send = isolated_env
+    broken_redis = mocker.MagicMock()
+    broken_redis.set.side_effect = RedisError("blip")
+    broken_redis.get.side_effect = RedisError("blip")
+    broken_redis.delete.side_effect = RedisError("blip")
+    mocker.patch("core.main._get_redis", return_value=broken_redis)
+    mocker.patch("core.main.get_ai_response", return_value="Ciao! Come posso aiutarti?")
+
+    resp = _post_message_from("393331234567", "Ciao, avete disponibilità?")
+    assert resp.status_code == 200
+    wa_send.assert_awaited_once_with("393331234567", "Ciao! Come posso aiutarti?")
+
+
+def test_transcribe_audio_strips_mime_type_parameters(mocker):
+    from core.transcribe import transcribe_audio
+
+    fake_client = mocker.MagicMock()
+    fake_client.audio.transcriptions.create.return_value = mocker.MagicMock(text="ciao")
+    mocker.patch("core.transcribe._get_client", return_value=fake_client)
+
+    text = transcribe_audio(b"fake-audio", mime_type="audio/mp4; codecs=mp4a.40.2")
+    assert text == "ciao"
+    passed_file = fake_client.audio.transcriptions.create.call_args.kwargs["file"]
+    assert passed_file.name == "audio.m4a"
+
+
+def test_lifespan_closes_whatsapp_and_bnb_clients(mocker):
+    wa_aclose = mocker.patch("core.main.WA.aclose", new_callable=mocker.AsyncMock)
+    bnb_mock = mocker.MagicMock()
+    bnb_mock.aclose = mocker.AsyncMock()
+    mocker.patch("core.main._bnb_api", bnb_mock)
+
+    with TestClient(app) as tc:
+        assert tc.get("/").status_code == 200
+
+    wa_aclose.assert_awaited_once()
+    bnb_mock.aclose.assert_awaited_once()

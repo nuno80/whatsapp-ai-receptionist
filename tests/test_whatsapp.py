@@ -1,28 +1,179 @@
 import hashlib
 import hmac
+import json
+import httpx
 import pytest
-from core.whatsapp import validate_webhook_signature, WhatsAppClient
+
+from core.whatsapp import MAX_MEDIA_BYTES, MAX_TEXT_LENGTH, WhatsAppClient, validate_webhook_signature
 
 SECRET = "test_app_secret"
 BODY = b'{"test": "data"}'
 
+
 def _make_sig(body: bytes, secret: str) -> str:
     return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
 
 def test_valid_signature():
     sig = _make_sig(BODY, SECRET)
     assert validate_webhook_signature(BODY, sig, SECRET) is True
 
+
 def test_invalid_signature():
     assert validate_webhook_signature(BODY, "sha256=invalid", SECRET) is False
+
 
 def test_missing_sha256_prefix():
     assert validate_webhook_signature(BODY, "invalidsig", SECRET) is False
 
+
+def test_empty_app_secret_fails_closed():
+    sig = _make_sig(BODY, "")
+    assert validate_webhook_signature(BODY, sig, "") is False
+
+
 @pytest.mark.asyncio
 async def test_client_send_calls_api(httpx_mock):
-    from core.whatsapp import WhatsAppClient
     httpx_mock.add_response(url="https://graph.facebook.com/v22.0/123/messages", json={"messages": [{"id": "msg_id"}]})
     client = WhatsAppClient(phone_number_id="123", access_token="token")
     await client.send_text("54911111111", "hola")
-    # No exception = pass
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_send_text_raises_on_non_2xx(httpx_mock):
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        status_code=400,
+        json={"error": {"code": 131047, "message": "Re-engagement message"}},
+    )
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.send_text("393331234567", "ciao")
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_send_text_splits_messages_over_4096_chars(httpx_mock):
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        json={"messages": [{"id": "m1"}]},
+    )
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    long_text = ("Paragrafo lungo di prova. " * 220).strip()
+    assert len(long_text) > MAX_TEXT_LENGTH
+
+    await client.send_text("393331234567", long_text)
+    await client.aclose()
+
+    reqs = httpx_mock.get_requests()
+    assert len(reqs) >= 2
+    bodies = [json.loads(r.content)["text"]["body"] for r in reqs]
+    assert all(len(b) <= MAX_TEXT_LENGTH for b in bodies)
+    assert " ".join(bodies) == long_text
+
+
+@pytest.mark.asyncio
+async def test_send_template_posts_meta_payload_and_raises_on_error(httpx_mock):
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        json={"messages": [{"id": "tmpl_1"}]},
+    )
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    await client.send_template("393331234567", "checkin_reminder", "it", ["Mario", "10 giugno 2026"])
+
+    req = httpx_mock.get_request()
+    payload = json.loads(req.content)
+    assert payload == {
+        "messaging_product": "whatsapp",
+        "to": "393331234567",
+        "type": "template",
+        "template": {
+            "name": "checkin_reminder",
+            "language": {"code": "it"},
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": "Mario"},
+                        {"type": "text", "text": "10 giugno 2026"},
+                    ],
+                }
+            ],
+        },
+    }
+
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        status_code=500,
+        text="Internal error",
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.send_template("393331234567", "checkin_reminder", "it", [])
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", ["", "../etc/passwd", "123/456", "abc?foo=bar", "id with space"])
+async def test_download_media_rejects_invalid_media_id(bad_id):
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    with pytest.raises(ValueError, match="media_id"):
+        await client.download_media(bad_id)
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_url", [
+    "http://lookaside.fbsbx.com/media/1",
+    "https://evil.example.com/media/1",
+    "https://notfbsbx.com/media/1",
+    "https://fbsbx.com.evil.com/media/1",
+])
+async def test_download_media_rejects_disallowed_url_without_leaking_token(httpx_mock, bad_url):
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/media_123",
+        json={"url": bad_url, "mime_type": "audio/ogg"},
+    )
+    client = WhatsAppClient(phone_number_id="123", access_token="super-secret-token")
+    with pytest.raises(ValueError, match="Disallowed"):
+        await client.download_media("media_123")
+    await client.aclose()
+    assert len(httpx_mock.get_requests()) == 1
+
+
+@pytest.mark.asyncio
+async def test_download_media_enforces_size_limit_and_succeeds_for_valid_meta_host(httpx_mock, monkeypatch):
+    download_url = "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=1"
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/media_ok",
+        json={"url": download_url, "mime_type": "audio/mp4; codecs=mp4a.40.2"},
+    )
+    httpx_mock.add_response(url=download_url, content=b"audio-bytes")
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    content, mime = await client.download_media("media_ok")
+    assert content == b"audio-bytes"
+    assert mime == "audio/mp4; codecs=mp4a.40.2"
+
+    # Rejects oversized Content-Length before reading body
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/media_big",
+        json={"url": download_url, "mime_type": "audio/ogg"},
+    )
+    httpx_mock.add_response(
+        url=download_url,
+        headers={"Content-Length": str(MAX_MEDIA_BYTES + 1)},
+        content=b"x",
+    )
+    with pytest.raises(ValueError, match="max size"):
+        await client.download_media("media_big")
+
+    # Rejects oversized streamed body even without Content-Length header
+    monkeypatch.setattr("core.whatsapp.MAX_MEDIA_BYTES", 8)
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/media_stream_big",
+        json={"url": download_url, "mime_type": "audio/ogg"},
+    )
+    httpx_mock.add_response(url=download_url, content=b"123456789")
+    with pytest.raises(ValueError, match="max size"):
+        await client.download_media("media_stream_big")
+    await client.aclose()
