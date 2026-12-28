@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -14,6 +15,7 @@ from redis.exceptions import RedisError
 from config.loader import load_config
 from core.ai import detect_language, extract_intent, get_ai_response, load_knowledge
 from core.bnb_api import (
+    AVAILABILITY_HORIZON_DAYS,
     BnbApiClient,
     BnbApiError,
     SUPPORTED_LANGS,
@@ -39,15 +41,46 @@ WA = WhatsAppClient(
 )
 APP_SECRET = os.environ["WHATSAPP_APP_SECRET"]
 VERIFY_TOKEN = os.environ["WHATSAPP_VERIFY_TOKEN"]
-INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "")
+INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "").strip()
 
 _bnb_api: BnbApiClient | None = None
 
-# In-memory fallbacks used when Redis is unavailable or errors out
-_message_locks: dict[str, float] = {}
-_reminder_locks: dict[str, float] = {}
-_guest_langs: dict[str, str] = {}
-_pending_previews: dict[str, dict] = {}
+_MAX_MEM_ENTRIES = 10_000
+_WAMID_TTL = 86_400
+_GUEST_LANG_TTL = 7 * 24 * 3600
+_RELEASE_LOCK_LUA = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) else return 0 end"
+)
+
+# In-memory fallbacks used when Redis is unavailable or errors out (TTL + bounded eviction)
+_seen_wamids: dict[str, float] = {}
+_message_locks: dict[str, tuple[str, float]] = {}
+_reminder_locks: dict[str, tuple[str, float]] = {}
+_guest_langs: dict[str, tuple[str, float]] = {}
+_pending_previews: dict[str, tuple[dict, float]] = {}
+
+
+def _mask_phone(phone: str | None) -> str:
+    s = (phone or "").strip()
+    if len(s) <= 4:
+        return "***"
+    return f"***{s[-4:]}"
+
+
+def _entry_expiry(entry) -> float:
+    return float(entry[1]) if isinstance(entry, tuple) else float(entry)
+
+
+def _prune_ttl_map(store: dict, now: float, max_entries: int = _MAX_MEM_ENTRIES) -> None:
+    """Evict expired entries; if still at capacity, evict oldest inserted keys."""
+    if len(store) < max_entries:
+        return
+    expired = [k for k, v in store.items() if now >= _entry_expiry(v)]
+    for k in expired:
+        store.pop(k, None)
+    while len(store) >= max_entries:
+        store.pop(next(iter(store)), None)
 
 
 def _get_redis():
@@ -59,7 +92,7 @@ def _get_bnb_api() -> BnbApiClient:
     if _bnb_api is None:
         _bnb_api = BnbApiClient(
             base_url=os.environ.get("BNB_API_URL", ""),
-            internal_secret=INTERNAL_SECRET or os.environ.get("INTERNAL_SECRET", ""),
+            internal_secret=(INTERNAL_SECRET or os.environ.get("INTERNAL_SECRET", "")).strip(),
         )
     return _bnb_api
 
@@ -75,55 +108,88 @@ def _is_host(phone: str, config: dict) -> bool:
 
 def _verify_internal_secret(request: Request) -> None:
     """Fail-closed verification for /internal/* endpoints using constant-time comparison."""
-    secret = request.headers.get("X-Internal-Secret", "")
-    if not INTERNAL_SECRET or not secret or not hmac.compare_digest(secret, INTERNAL_SECRET):
+    expected = INTERNAL_SECRET.strip()
+    secret = request.headers.get("X-Internal-Secret", "").strip()
+    if not expected or not secret or not hmac.compare_digest(secret, expected):
         raise HTTPException(status_code=403)
 
 
-def _acquire_message_lock(phone: str, ttl: int = 15) -> bool:
+def _claim_wamid(wamid: str, ttl: int = _WAMID_TTL) -> bool:
+    """Atomically claim a WhatsApp message ID. Returns True if new, False if duplicate."""
+    if not wamid:
+        return True
     r = _get_redis()
     if r:
         try:
-            return bool(r.set(f"msg_lock:{phone}", "1", nx=True, ex=ttl))
+            return bool(r.set(f"wamid:{wamid}", "1", nx=True, ex=ttl))
         except RedisError as exc:
-            logger.warning("Redis message lock acquire failed for %s: %s", phone, exc)
+            logger.warning("Redis wamid dedupe failed: %s", exc)
     now = time.time()
-    if now < _message_locks.get(phone, 0):
+    exp = _seen_wamids.get(wamid)
+    if exp is not None and now < exp:
         return False
-    _message_locks[phone] = now + ttl
+    _prune_ttl_map(_seen_wamids, now)
+    _seen_wamids[wamid] = now + ttl
     return True
 
 
-def _release_message_lock(phone: str) -> None:
-    _message_locks.pop(phone, None)
+def _acquire_message_lock(phone: str, ttl: int = 15) -> str | None:
+    token = uuid.uuid4().hex
     r = _get_redis()
     if r:
         try:
-            r.delete(f"msg_lock:{phone}")
+            return token if r.set(f"msg_lock:{phone}", token, nx=True, ex=ttl) else None
         except RedisError as exc:
-            logger.warning("Redis message lock release failed for %s: %s", phone, exc)
+            logger.warning("Redis message lock acquire failed for %s: %s", _mask_phone(phone), exc)
+    now = time.time()
+    existing = _message_locks.get(phone)
+    if existing is not None and now < _entry_expiry(existing):
+        return None
+    _prune_ttl_map(_message_locks, now)
+    _message_locks[phone] = (token, now + ttl)
+    return token
 
 
-def _acquire_reminder_lock(ttl: int = 300) -> bool:
+def _release_message_lock(phone: str, token: str | None) -> None:
+    if not token:
+        return
+    existing = _message_locks.get(phone)
+    if isinstance(existing, tuple) and existing[0] == token:
+        _message_locks.pop(phone, None)
     r = _get_redis()
     if r:
         try:
-            return bool(r.set("reminders_lock", "1", nx=True, ex=ttl))
+            r.eval(_RELEASE_LOCK_LUA, 1, f"msg_lock:{phone}", token)
+        except RedisError as exc:
+            logger.warning("Redis message lock release failed for %s: %s", _mask_phone(phone), exc)
+
+
+def _acquire_reminder_lock(ttl: int = 300) -> str | None:
+    token = uuid.uuid4().hex
+    r = _get_redis()
+    if r:
+        try:
+            return token if r.set("reminders_lock", token, nx=True, ex=ttl) else None
         except RedisError as exc:
             logger.warning("Redis reminder lock acquire failed: %s", exc)
     now = time.time()
-    if now < _reminder_locks.get("reminders", 0):
-        return False
-    _reminder_locks["reminders"] = now + ttl
-    return True
+    existing = _reminder_locks.get("reminders")
+    if existing is not None and now < _entry_expiry(existing):
+        return None
+    _reminder_locks["reminders"] = (token, now + ttl)
+    return token
 
 
-def _release_reminder_lock() -> None:
-    _reminder_locks.pop("reminders", None)
+def _release_reminder_lock(token: str | None) -> None:
+    if not token:
+        return
+    existing = _reminder_locks.get("reminders")
+    if isinstance(existing, tuple) and existing[0] == token:
+        _reminder_locks.pop("reminders", None)
     r = _get_redis()
     if r:
         try:
-            r.delete("reminders_lock")
+            r.eval(_RELEASE_LOCK_LUA, 1, "reminders_lock", token)
         except RedisError as exc:
             logger.warning("Redis reminder lock release failed: %s", exc)
 
@@ -135,22 +201,33 @@ def _get_guest_lang(phone: str) -> str | None:
             lang = r.get(f"guest_lang:{phone}")
             return lang if lang in SUPPORTED_LANGS else None
         except RedisError as exc:
-            logger.warning("Redis guest_lang get failed for %s: %s", phone, exc)
-    return _guest_langs.get(phone)
+            logger.warning("Redis guest_lang get failed for %s: %s", _mask_phone(phone), exc)
+    entry = _guest_langs.get(phone)
+    if entry is None:
+        return None
+    if isinstance(entry, tuple):
+        lang, exp = entry
+        if time.time() >= exp:
+            _guest_langs.pop(phone, None)
+            return None
+        return lang
+    return entry
 
 
-def _set_guest_lang(phone: str, lang: str) -> None:
+def _set_guest_lang(phone: str, lang: str, ttl: int = _GUEST_LANG_TTL) -> None:
     code = lang.strip().lower()[:2]
     if code not in SUPPORTED_LANGS:
         return
     r = _get_redis()
     if r:
         try:
-            r.set(f"guest_lang:{phone}", code)
+            r.set(f"guest_lang:{phone}", code, ex=ttl)
             return
         except RedisError as exc:
-            logger.warning("Redis guest_lang set failed for %s: %s", phone, exc)
-    _guest_langs[phone] = code
+            logger.warning("Redis guest_lang set failed for %s: %s", _mask_phone(phone), exc)
+    now = time.time()
+    _prune_ttl_map(_guest_langs, now)
+    _guest_langs[phone] = (code, now + ttl)
 
 
 def _save_pending_preview(phone: str, preview: dict, ttl: int = 900) -> None:
@@ -160,8 +237,10 @@ def _save_pending_preview(phone: str, preview: dict, ttl: int = 900) -> None:
             r.set(f"pending_preview:{phone}", json_lib.dumps(preview), ex=ttl)
             return
         except RedisError as exc:
-            logger.warning("Redis pending_preview set failed for %s: %s", phone, exc)
-    _pending_previews[phone] = preview
+            logger.warning("Redis pending_preview set failed for %s: %s", _mask_phone(phone), exc)
+    now = time.time()
+    _prune_ttl_map(_pending_previews, now)
+    _pending_previews[phone] = (preview, now + ttl)
 
 
 def _get_pending_preview(phone: str) -> dict | None:
@@ -173,10 +252,19 @@ def _get_pending_preview(phone: str) -> dict | None:
                 return None
             return json_lib.loads(raw if isinstance(raw, str) else raw.decode("utf-8"))
         except RedisError as exc:
-            logger.warning("Redis pending_preview get failed for %s: %s", phone, exc)
+            logger.warning("Redis pending_preview get failed for %s: %s", _mask_phone(phone), exc)
         except (ValueError, TypeError):
             return None
-    return _pending_previews.get(phone)
+    entry = _pending_previews.get(phone)
+    if entry is None:
+        return None
+    if isinstance(entry, tuple):
+        preview, exp = entry
+        if time.time() >= exp:
+            _pending_previews.pop(phone, None)
+            return None
+        return preview
+    return entry
 
 
 def _delete_pending_preview(phone: str) -> None:
@@ -186,7 +274,7 @@ def _delete_pending_preview(phone: str) -> None:
         try:
             r.delete(f"pending_preview:{phone}")
         except RedisError as exc:
-            logger.warning("Redis pending_preview delete failed for %s: %s", phone, exc)
+            logger.warning("Redis pending_preview delete failed for %s: %s", _mask_phone(phone), exc)
 
 
 def _clear_guest_state(phone: str) -> list[str]:
@@ -205,7 +293,7 @@ def _clear_guest_state(phone: str) -> list[str]:
             if r.delete(f"pending_preview:{phone}"):
                 cleaned.append("pending_preview")
         except RedisError as exc:
-            logger.warning("Redis clear_guest_state failed for %s: %s", phone, exc)
+            logger.warning("Redis clear_guest_state failed for %s: %s", _mask_phone(phone), exc)
     if _guest_langs.pop(phone, None) is not None and "guest_lang" not in cleaned:
         cleaned.append("guest_lang")
     if _pending_previews.pop(phone, None) is not None and "pending_preview" not in cleaned:
@@ -213,11 +301,23 @@ def _clear_guest_state(phone: str) -> list[str]:
     return cleaned
 
 
+_PLACEHOLDER_NAMES = frozenset({
+    "ospite", "guest", "cliente", "huésped", "huesped", "voyageur", "gast", "unknown", "n/a",
+})
+
+
+def _clean_guest_name(raw: str | None) -> str:
+    name = re.sub(r"\s+", " ", (raw or "")).strip()
+    if not name or name.lower() in _PLACEHOLDER_NAMES:
+        return ""
+    return name
+
+
 def _infer_pay_mode(text: str) -> str | None:
     low = (text or "").lower()
-    if re.search(r"\b(acconto|30\s*%|deposit|dep[oó]sito|acompte|anzahlung)\b", low):
+    if re.search(r"\b(?:acconto|deposit|dep[oó]sito|acompte|anzahlung)\b|\b30\s*%(?!\w)", low):
         return "deposit"
-    if re.search(r"\b(totale|intero|100\s*%|full|total|complet|gesamt)\b", low):
+    if re.search(r"\b(?:totale|intero|full|total|complet|gesamt)\b|\b100\s*%(?!\w)", low):
         return "stripe"
     return None
 
@@ -294,18 +394,18 @@ def _format_preview_recap(intent: dict, quote: dict, lang: str) -> str:
     booking_cfg = CONFIG.get("booking", {})
     ci_time = booking_cfg.get("checkin_time", "15:00")
     co_time = booking_cfg.get("checkout_time", "10:00")
-    ci_str = format_date_long(intent["checkin"], code)
-    co_str = format_date_long(intent["checkout"], code)
-    nights = quote["nights"]
-    guests = quote["guests"]
-    name = intent.get("user_name", "Ospite")
+    ci_str = format_date_long(intent.get("checkin") or "", code)
+    co_str = format_date_long(intent.get("checkout") or "", code)
+    nights = quote.get("nights", 0)
+    guests = quote.get("guests", intent.get("guests", 1))
+    name = _clean_guest_name(intent.get("user_name")) or "—"
 
-    base_s = format_eur(quote["baseCents"])
+    base_s = format_eur(quote.get("baseCents", 0))
     disc_c = quote.get("discountCents", 0)
     clean_c = quote.get("cleaningCents", 0)
     tax_c = quote.get("taxCents", 0)
-    total_s = format_eur(quote["totalCents"])
-    dep_s = format_eur(quote["depositCents"])
+    total_s = format_eur(quote.get("totalCents", 0))
+    dep_s = format_eur(quote.get("depositCents", 0))
 
     labels = {
         "it": ("*Riepilogo soggiorno*", "Check-in", f"dalle {ci_time}", "Check-out", f"entro le {co_time}", "Ospiti", "Intestatario", f"Soggiorno ({nights} notti)", "Sconto soggiorno lungo (≥7 notti)", "Pulizie finali", "Tassa di soggiorno", "Totale", "Acconto 30%", f"Vuoi procedere pagando il *totale ({total_s})* oppure l'*acconto del 30% ({dep_s})* con carta? La conferma è immediata."),
@@ -464,7 +564,7 @@ async def _safe_send_text(phone: str, text: str) -> bool:
         await WA.send_text(phone, text)
         return True
     except Exception as exc:
-        logger.error("Failed to send WhatsApp text to %s: %s", phone, exc)
+        logger.error("Failed to send WhatsApp text to %s: %s", _mask_phone(phone), exc)
         return False
 
 
@@ -491,7 +591,7 @@ async def _notify_hosts(message: str) -> int:
                 await WA.send_text(host_phone, message)
             notified += 1
         except Exception as exc:
-            logger.error("Failed to notify host %s: %s", host.get("name", host_phone), exc)
+            logger.error("Failed to notify host %s: %s", host.get("name") or _mask_phone(host_phone), exc)
     return notified
 
 
@@ -517,9 +617,63 @@ async def verify_webhook(
     hub_verify_token: str = Query(alias="hub.verify_token"),
     hub_challenge: str = Query(alias="hub.challenge"),
 ):
-    if hub_mode == "subscribe" and hub_verify_token == VERIFY_TOKEN:
+    if hub_mode == "subscribe" and VERIFY_TOKEN and hmac.compare_digest(hub_verify_token, VERIFY_TOKEN):
         return PlainTextResponse(hub_challenge)
     raise HTTPException(status_code=403)
+
+
+async def _handle_incoming_message(message: dict) -> None:
+    raw_from = message.get("from")
+    if not isinstance(raw_from, str) or not raw_from.strip():
+        return
+    phone = normalize_phone(raw_from)
+    if not phone:
+        return
+
+    msg_type = message.get("type")
+    if msg_type == "reaction":
+        return
+
+    wamid = (message.get("id") or "").strip() if isinstance(message.get("id"), str) else ""
+    if wamid and not await asyncio.to_thread(_claim_wamid, wamid):
+        logger.info("Duplicate wamid skipped for %s", _mask_phone(phone))
+        return
+
+    try:
+        if msg_type == "text":
+            user_text = message["text"]["body"]
+        elif msg_type == "audio":
+            media_id = message["audio"]["id"]
+            try:
+                audio_bytes, mime_type = await WA.download_media(media_id)
+                guest_lang = await asyncio.to_thread(_get_guest_lang, phone)
+                user_text = await asyncio.to_thread(transcribe_audio, audio_bytes, mime_type, lang=guest_lang)
+                logger.info("Audio transcribed for %s (%d chars)", _mask_phone(phone), len(user_text))
+            except Exception as exc:
+                logger.error("Audio transcription failed for %s: %s", _mask_phone(phone), exc)
+                await _safe_send_text(phone, "Non sono riuscito a elaborare l'audio. Puoi scrivermelo come testo? / Could you send it as text instead?")
+                return
+        else:
+            await _safe_send_text(phone, "Al momento posso elaborare solo messaggi di testo e audio. / I can only process text and audio messages for now.")
+            return
+    except (KeyError, TypeError):
+        return
+
+    # Host-only debug command: reset chat state scoped strictly to the requesting phone
+    if user_text.strip().upper() == "RESET" and _is_host(phone, CONFIG):
+        cleaned = await asyncio.to_thread(_clear_guest_state, phone)
+        await _safe_send_text(phone, f"[SYSTEM] Stato chat resettato per il tuo numero. ({','.join(cleaned) or 'clean'})")
+        return
+
+    lock_token = await asyncio.to_thread(_acquire_message_lock, phone)
+    if not lock_token:
+        logger.info("Message from %s skipped (already processing)", _mask_phone(phone))
+        return
+
+    try:
+        await _process_message(phone, user_text)
+    finally:
+        await asyncio.to_thread(_release_message_lock, phone, lock_token)
 
 
 @app.post("/webhook")
@@ -529,56 +683,36 @@ async def receive_message(request: Request):
     if not validate_webhook_signature(body, signature, APP_SECRET):
         raise HTTPException(status_code=403, detail="Invalid signature")
 
-    data = await request.json()
-
     try:
-        entry = data["entry"][0]
-        change = entry["changes"][0]["value"]
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
 
-        if "statuses" in change:
-            return Response(status_code=200)
-
-        message = change["messages"][0]
-        phone = message["from"]
-        msg_type = message.get("type")
-
-        if msg_type == "text":
-            user_text = message["text"]["body"]
-        elif msg_type == "audio":
-            media_id = message["audio"]["id"]
-            try:
-                audio_bytes, mime_type = await WA.download_media(media_id)
-                guest_lang = await asyncio.to_thread(_get_guest_lang, phone)
-                user_text = await asyncio.to_thread(transcribe_audio, audio_bytes, mime_type, lang=guest_lang)
-                logger.info("Audio transcribed for %s: %s", phone, user_text[:100])
-            except Exception as exc:
-                logger.error("Audio transcription failed: %s", exc)
-                await _safe_send_text(phone, "Non sono riuscito a elaborare l'audio. Puoi scrivermelo come testo? / Could you send it as text instead?")
-                return Response(status_code=200)
-        else:
-            await _safe_send_text(phone, "Al momento posso elaborare solo messaggi di testo e audio. / I can only process text and audio messages for now.")
-            return Response(status_code=200)
-
-        # Host-only debug command: reset chat state scoped strictly to the requesting phone
-        if user_text.strip().upper() == "RESET" and _is_host(phone, CONFIG):
-            cleaned = await asyncio.to_thread(_clear_guest_state, phone)
-            await _safe_send_text(phone, f"[SYSTEM] Stato chat resettato per il tuo numero. ({','.join(cleaned) or 'clean'})")
-            return Response(status_code=200)
-
-    except (KeyError, IndexError):
+    entries = data.get("entry") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
         return Response(status_code=200)
 
-    if not await asyncio.to_thread(_acquire_message_lock, phone):
-        logger.info("Message from %s skipped (already processing)", phone)
-        await asyncio.to_thread(HISTORY.add, phone, "user", user_text)
-        return Response(status_code=200)
-
-    try:
-        await _process_message(phone, user_text)
-    finally:
-        await asyncio.to_thread(_release_message_lock, phone)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for change_item in entry.get("changes") or []:
+            if not isinstance(change_item, dict):
+                continue
+            change = change_item.get("value")
+            if not isinstance(change, dict) or "messages" not in change:
+                continue
+            for message in change.get("messages") or []:
+                if isinstance(message, dict):
+                    await _handle_incoming_message(message)
 
     return Response(status_code=200)
+
+
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 async def _process_message(phone: str, user_text: str) -> None:
@@ -593,10 +727,12 @@ async def _process_message(phone: str, user_text: str) -> None:
     knowledge = load_knowledge(guest_lang or "it")
 
     free_ranges: list[dict] = []
+    pending_preview: dict | None = None
     if CONFIG.get("modules", {}).get("booking"):
+        pending_preview = await asyncio.to_thread(_get_pending_preview, phone)
         try:
             blocked = await _get_bnb_api().get_blocked_ranges()
-            free_ranges = compute_free_ranges(blocked, days_ahead=90)
+            free_ranges = compute_free_ranges(blocked, days_ahead=AVAILABILITY_HORIZON_DAYS)
         except BnbApiError as exc:
             logger.error("Availability fetch failed: %s", exc)
 
@@ -609,16 +745,18 @@ async def _process_message(phone: str, user_text: str) -> None:
             knowledge=knowledge,
             free_ranges=free_ranges,
             detected_lang=guest_lang,
+            pending_preview=pending_preview,
         )
     except Exception as exc:
-        logger.error("LLM call failed for %s: %s", phone, exc)
+        logger.error("LLM call failed for %s: %s", _mask_phone(phone), exc)
         await _safe_send_text(phone, _format_ai_fallback(guest_lang))
         return
 
     intent, visible_response = extract_intent(ai_response)
     if not intent:
-        await asyncio.to_thread(HISTORY.add, phone, "assistant", ai_response)
-        await _safe_send_text(phone, ai_response)
+        reply = visible_response or _format_ai_fallback(guest_lang)
+        await asyncio.to_thread(HISTORY.add, phone, "assistant", reply)
+        await _safe_send_text(phone, reply)
         return
 
     if intent.get("lang"):
@@ -634,11 +772,18 @@ async def _process_message(phone: str, user_text: str) -> None:
     intent_type = intent.get("intent", "")
     logger.info("Intent detected: %s", intent_type)
 
-    # Promote repeated booking_preview when guest clearly selected a payment mode for the same dates
+    # Promote repeated booking_preview when guest clearly selected a payment mode for the same quote
     if intent_type == "booking_preview":
-        prev = await asyncio.to_thread(_get_pending_preview, phone)
+        prev = pending_preview if pending_preview is not None else await asyncio.to_thread(_get_pending_preview, phone)
         inferred = _infer_pay_mode(user_text)
-        if prev and inferred and prev.get("checkin") == intent.get("checkin") and prev.get("checkout") == intent.get("checkout"):
+        intent_guests = _safe_int(intent.get("guests"), _safe_int(prev.get("guests") if prev else None, 0))
+        if (
+            prev
+            and inferred
+            and prev.get("checkin") == intent.get("checkin")
+            and prev.get("checkout") == intent.get("checkout")
+            and _safe_int(prev.get("guests"), 0) == intent_guests
+        ):
             intent = {**prev, **intent, "intent": "booking_checkout", "pay_mode": inferred}
             intent_type = "booking_checkout"
 
@@ -657,11 +802,20 @@ async def _process_message(phone: str, user_text: str) -> None:
 async def _handle_booking_preview(phone: str, intent: dict, lang: str, free_ranges: list[dict]) -> None:
     checkin = (intent.get("checkin") or "").strip()
     checkout = (intent.get("checkout") or "").strip()
-    try:
-        guests = int(intent.get("guests", 1))
-    except (TypeError, ValueError):
-        guests = 1
+    if not checkin or not checkout:
+        msg = _format_quote_error("errServer", lang)
+        await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
+        await _safe_send_text(phone, msg)
+        return
 
+    user_name = _clean_guest_name(intent.get("user_name"))
+    if not user_name:
+        msg = _format_quote_error("errName", lang)
+        await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
+        await _safe_send_text(phone, msg)
+        return
+
+    guests = _safe_int(intent.get("guests"), 1)
     max_guests = CONFIG.get("booking", {}).get("max_guests", 2)
     if guests < 1 or guests > max_guests:
         msg = {
@@ -690,33 +844,47 @@ async def _handle_booking_preview(phone: str, intent: dict, lang: str, free_rang
         await _safe_send_text(phone, msg)
         return
 
-    recap = _format_preview_recap(intent, quote, lang)
     preview_data = {
         "checkin": checkin,
         "checkout": checkout,
         "guests": guests,
-        "user_name": intent.get("user_name", "Ospite"),
+        "user_name": user_name,
         "lang": lang,
     }
+    recap = _format_preview_recap(preview_data, quote, lang)
     await asyncio.to_thread(_save_pending_preview, phone, preview_data)
-    await asyncio.to_thread(
-        HISTORY.add,
-        phone,
-        "assistant",
-        recap + "\n[SYSTEM NOTE: When guest picks 100%/full emit booking_checkout pay_mode='stripe'; when 30%/deposit emit pay_mode='deposit']",
-    )
+    await asyncio.to_thread(HISTORY.add, phone, "assistant", recap)
     await _safe_send_text(phone, recap)
 
 
 async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ranges: list[dict]) -> None:
-    prev = await asyncio.to_thread(_get_pending_preview, phone) or {}
-    checkin = (intent.get("checkin") or prev.get("checkin") or "").strip()
-    checkout = (intent.get("checkout") or prev.get("checkout") or "").strip()
-    user_name = (intent.get("user_name") or prev.get("user_name") or "Ospite").strip()
-    try:
-        guests = int(intent.get("guests") or prev.get("guests") or 1)
-    except (TypeError, ValueError):
-        guests = 1
+    prev = await asyncio.to_thread(_get_pending_preview, phone)
+    prev_dict = prev or {}
+    checkin = (intent.get("checkin") or prev_dict.get("checkin") or "").strip()
+    checkout = (intent.get("checkout") or prev_dict.get("checkout") or "").strip()
+    user_name = _clean_guest_name(intent.get("user_name") or prev_dict.get("user_name"))
+    guests = _safe_int(intent.get("guests") or prev_dict.get("guests"), 1)
+
+    if not user_name:
+        msg = _format_quote_error("errName", lang)
+        await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
+        await _safe_send_text(phone, msg)
+        return
+
+    preview_matches = (
+        bool(prev)
+        and prev.get("checkin") == checkin
+        and prev.get("checkout") == checkout
+        and _safe_int(prev.get("guests"), 0) == guests
+    )
+    if not preview_matches:
+        await _handle_booking_preview(
+            phone,
+            {**intent, "checkin": checkin, "checkout": checkout, "guests": guests, "user_name": user_name},
+            lang,
+            free_ranges,
+        )
+        return
 
     pay_mode = _normalize_pay_mode(intent.get("pay_mode") or intent.get("payMode"))
     if not pay_mode:
@@ -767,6 +935,27 @@ async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ran
     await _safe_send_text(phone, msg)
 
 
+def _format_handoff_bookings(bookings: list[dict], lang: str, ci_time: str, co_time: str) -> str:
+    if not bookings:
+        return ""
+    if len(bookings) == 1:
+        b = bookings[0]
+        ci = format_date_long(b.get("checkIn", ""), lang)
+        co = format_date_long(b.get("checkOut", ""), lang)
+        return f" ({ci} {ci_time} – {co} {co_time})"
+    items = ", ".join(
+        f"{format_date_long(b.get('checkIn', ''), lang)} – {format_date_long(b.get('checkOut', ''), lang)}"
+        for b in bookings
+    )
+    return {
+        "it": f" relativa alle tue {len(bookings)} prenotazioni confermate ({items})",
+        "en": f" regarding your {len(bookings)} confirmed bookings ({items})",
+        "es": f" sobre tus {len(bookings)} reservas confirmadas ({items})",
+        "fr": f" concernant vos {len(bookings)} réservations confirmées ({items})",
+        "de": f" zu Ihren {len(bookings)} bestätigten Buchungen ({items})",
+    }[lang]
+
+
 async def _handle_host_handoff(phone: str, intent: dict, user_text: str, lang: str) -> None:
     reason = (intent.get("reason") or "other").strip().lower()
     details = (intent.get("details") or user_text).strip()
@@ -780,7 +969,7 @@ async def _handle_host_handoff(phone: str, intent: dict, user_text: str, lang: s
         try:
             bookings = await _get_bnb_api().find_bookings_by_phone(norm_phone)
         except BnbApiError as exc:
-            logger.error("find_bookings_by_phone failed for %s: %s", norm_phone, exc)
+            logger.error("find_bookings_by_phone failed for %s: %s", _mask_phone(norm_phone), exc)
 
     reason_labels = {
         "cancellation": "Cancellazione",
@@ -798,8 +987,8 @@ async def _handle_host_handoff(phone: str, intent: dict, user_text: str, lang: s
             for b in bookings:
                 mode_lbl = "Acconto 30%" if b.get("payMode") == "deposit" else "Totale 100%"
                 host_lines.append(
-                    f"  - {b.get('guestName', 'Ospite')}: {format_date_long(b['checkIn'], 'it')} ({ci_time}) → "
-                    f"{format_date_long(b['checkOut'], 'it')} ({co_time}), {b.get('guests')} ospiti, "
+                    f"  - {b.get('guestName', 'Ospite')}: {format_date_long(b.get('checkIn', ''), 'it')} ({ci_time}) → "
+                    f"{format_date_long(b.get('checkOut', ''), 'it')} ({co_time}), {b.get('guests')} ospiti, "
                     f"{format_eur(int(b.get('totalCents', 0)))} ({mode_lbl}) [ID: {b.get('id')}]"
                 )
         else:
@@ -816,12 +1005,7 @@ async def _handle_host_handoff(phone: str, intent: dict, user_text: str, lang: s
             "de": "Vielen Dank für den Hinweis! Ich habe Ihre Anfrage an unsere Gastgeber Maria und Armando weitergeleitet, die Freundschafts- und Sonderkonditionen direkt betreuen — sie melden sich bald bei Ihnen.",
         }[lang]
     else:
-        found_str = ""
-        if bookings:
-            b = bookings[0]
-            ci = format_date_long(b["checkIn"], lang)
-            co = format_date_long(b["checkOut"], lang)
-            found_str = f" ({ci} {ci_time} – {co} {co_time})"
+        found_str = _format_handoff_bookings(bookings, lang, ci_time, co_time)
         guest_msg = {
             "it": f"Ho inoltrato la tua richiesta{found_str} ai nostri host Maria e Armando, che ti contatteranno al più presto per gestirla direttamente.\n\nTi ricordo che la cancellazione è gratuita fino a *{free_days} giorni prima* del check-in.",
             "en": f"I have forwarded your request{found_str} to our hosts Maria and Armando, who will contact you shortly to handle it directly.\n\nAs a reminder, cancellation is free up to *{free_days} days before* check-in.",
@@ -838,12 +1022,12 @@ async def _send_guest_event_message(guest_phone: str, guest_msg: str, booking_id
     try:
         await WA.send_text(guest_phone, guest_msg)
     except Exception as exc:
-        logger.error("Failed to notify guest %s for booking %s: %s", guest_phone, booking_id, exc)
+        logger.error("Failed to notify guest %s for booking %s: %s", _mask_phone(guest_phone), booking_id, exc)
         return False
     try:
         await asyncio.to_thread(HISTORY.add, normalize_phone(guest_phone), "assistant", guest_msg)
     except Exception as exc:
-        logger.warning("Failed to persist booking event history for %s: %s", guest_phone, exc)
+        logger.warning("Failed to persist booking event history for %s: %s", _mask_phone(guest_phone), exc)
     return True
 
 
@@ -923,13 +1107,14 @@ async def trigger_reminders(request: Request):
     _verify_internal_secret(request)
     if not CONFIG.get("modules", {}).get("reminders", True):
         return {"sent": 0, "error": "reminders module disabled"}
-    if not await asyncio.to_thread(_acquire_reminder_lock):
+    lock_token = await asyncio.to_thread(_acquire_reminder_lock)
+    if not lock_token:
         logger.info("Reminders run skipped (already in progress)")
         return {"sent": 0, "skipped": True}
     try:
         sent = await send_reminders(CONFIG, _get_bnb_api(), WA)
     finally:
-        await asyncio.to_thread(_release_reminder_lock)
+        await asyncio.to_thread(_release_reminder_lock, lock_token)
     return {"sent": sent}
 
 
@@ -937,8 +1122,13 @@ async def trigger_reminders(request: Request):
 async def reset_guest(request: Request):
     """Flush conversation history, language, and pending preview for a phone number."""
     _verify_internal_secret(request)
-    data = await request.json()
-    phone = (data.get("phone") or "").strip()
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    phone = normalize_phone((data.get("phone") or "").strip())
     if not phone:
         raise HTTPException(status_code=400, detail="phone required")
     cleaned = await asyncio.to_thread(_clear_guest_state, phone)

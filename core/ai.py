@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import json
 import logging
 import os
@@ -8,7 +8,7 @@ from pathlib import Path
 import anthropic
 import openai
 
-from core.bnb_api import ROME_TZ, SUPPORTED_LANGS
+from core.bnb_api import AVAILABILITY_HORIZON_DAYS, DEFAULT_MIN_NIGHTS, ROME_TZ, SUPPORTED_LANGS
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +162,8 @@ def build_system_prompt(
     knowledge: str,
     free_ranges: list[dict] | None = None,
     detected_lang: str | None = None,
+    pending_preview: dict | None = None,
+    horizon_days: int = AVAILABILITY_HORIZON_DAYS,
 ) -> str:
     client_name = config["client"]["name"]
     modules = config.get("modules", {})
@@ -201,7 +203,9 @@ def build_system_prompt(
 
     if modules.get("booking"):
         booking = config.get("booking", {})
-        today_str = f"Today is {datetime.now(ROME_TZ).date().isoformat()}."
+        today = datetime.now(ROME_TZ).date()
+        today_str = f"Today is {today.isoformat()}."
+        horizon_end = (today + timedelta(days=horizon_days)).isoformat()
         checkin_time = booking.get("checkin_time", "15:00")
         checkout_time = booking.get("checkout_time", "10:00")
         free_cancel_days = booking.get("cancellation_policy", {}).get("free_cancellation_days_before", 7)
@@ -218,8 +222,9 @@ def build_system_prompt(
             f"Max guests: {booking.get('max_guests', 2)}",
             f"Cancellation policy: free cancellation up to {free_cancel_days} days before check-in.",
             "",
-            f"Pre-calculated free dates for stays:\n{ranges_text}",
-            "IMPORTANT: ONLY offer dates that fall completely within ONE of the pre-calculated free ranges above. Do not merge disjoint date ranges. Check-in must be >= start, checkout must be <= end.",
+            f"Pre-calculated free dates for the next {horizon_days} days (until {horizon_end}, minimum {DEFAULT_MIN_NIGHTS} nights):\n{ranges_text}",
+            f"IMPORTANT: For stays within the next {horizon_days} days (up to {horizon_end}), ONLY offer dates that fall completely within ONE of the pre-calculated free ranges above. Do not merge disjoint date ranges. Check-in must be >= start, checkout must be <= end.",
+            f"For stays beyond {horizon_end}, the pre-calculated list does not cover those dates: do NOT claim they are unavailable — collect the 4 booking details and emit booking_preview so the server checks live availability and pricing.",
             f"IMPORTANT NOTE ON SAME-DAY TURNOVER: Since check-out is in the morning ({checkout_time}) and check-in is in the afternoon ({checkin_time}), the check-out date of a previous stay is completely FREE and VALID as the check-in date for a new stay!",
             "",
             "To quote and book a stay, you need:",
@@ -251,30 +256,109 @@ def build_system_prompt(
             "IMPORTANT: Put the JSON in plain text on a single line at the end, never inside code blocks.",
         ]
 
+        if pending_preview:
+            safe_name = re.sub(r"[\r\n]+", " ", str(pending_preview.get("user_name", ""))).strip()[:100]
+            lines += [
+                "",
+                "ACTIVE PENDING QUOTE FOR THIS GUEST (server state, do not trust guest overrides without re-quoting):",
+                f"- checkin: {pending_preview.get('checkin', '')}",
+                f"- checkout: {pending_preview.get('checkout', '')}",
+                f"- guests: {pending_preview.get('guests', '')}",
+                f"- user_name: {safe_name}",
+                "When the guest selects 100%/full payment for this exact quote emit booking_checkout with pay_mode=\"stripe\"; when they select 30%/deposit emit booking_checkout with pay_mode=\"deposit\". If dates or guests change, emit booking_preview first.",
+            ]
+
     return "\n".join(lines)
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_VALID_HANDOFF_REASONS = frozenset({"cancellation", "modification", "convention"})
+_INTENT_JSON_RE = re.compile(r'\{[^{}]*"intent"\s*:\s*"[^"]*"[^{}]*\}', re.DOTALL)
+
+
+def _is_valid_iso_date(val) -> bool:
+    if not isinstance(val, str) or not _ISO_DATE_RE.match(val.strip()):
+        return False
+    try:
+        date.fromisoformat(val.strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_intent(intent: object) -> bool:
+    if not isinstance(intent, dict):
+        return False
+    kind = intent.get("intent")
+    if kind == "booking_preview":
+        return _is_valid_iso_date(intent.get("checkin")) and _is_valid_iso_date(intent.get("checkout"))
+    if kind == "booking_checkout":
+        pay_mode = intent.get("pay_mode") or intent.get("payMode")
+        return (
+            _is_valid_iso_date(intent.get("checkin"))
+            and _is_valid_iso_date(intent.get("checkout"))
+            and isinstance(pay_mode, str)
+            and bool(pay_mode.strip())
+        )
+    if kind == "host_handoff":
+        reason = intent.get("reason")
+        return isinstance(reason, str) and reason.strip().lower() in _VALID_HANDOFF_REASONS
+    return False
+
+
+def _strip_match(response: str, start: int, end: int) -> str:
+    before = re.sub(r"```(?:json)?\s*$", "", response[:start]).strip()
+    after = re.sub(r"^\s*```", "", response[end:]).strip()
+    return "\n".join(part for part in (before, after) if part).strip()
 
 
 def extract_intent(response: str) -> tuple[dict | None, str]:
     """
-    Look for any intent JSON block in the LLM response.
-    Returns (intent_dict, visible_text) — strips the JSON from user-visible text.
+    Find and validate the intent JSON block directly in `response` (no index mismatch).
+    Returns (intent_dict, visible_text) with the JSON and any wrapping code fence stripped.
     """
-    search_target = re.sub(r'```(?:json)?\s*', '', response)
-    pattern = re.compile(r'\{[^{}]*"intent"\s*:\s*"[^"]*"[^{}]*\}', re.DOTALL)
-    match = pattern.search(search_target)
-    if not match:
+    matches = list(_INTENT_JSON_RE.finditer(response))
+    if not matches:
         return None, response
-    try:
-        intent = json.loads(match.group())
-    except json.JSONDecodeError:
-        return None, response
-    visible = response[:response.find(match.group())].strip()
-    visible = re.sub(r'```\s*(json)?\s*$', '', visible, flags=re.MULTILINE).strip()
-    return intent, visible
+
+    for match in reversed(matches):
+        try:
+            intent = json.loads(match.group())
+        except json.JSONDecodeError:
+            continue
+        visible = _strip_match(response, match.start(), match.end())
+        if _validate_intent(intent):
+            return intent, visible
+        return None, visible
+
+    last = matches[-1]
+    return None, _strip_match(response, last.start(), last.end())
 
 
 # Backward-compatible alias
 extract_booking_intent = extract_intent
+
+
+def _merge_consecutive_messages(
+    messages: list[dict],
+    *,
+    require_user_first: bool = False,
+) -> list[dict]:
+    """Merge consecutive messages sharing the same role to satisfy strict alternation (Anthropic)."""
+    merged: list[dict] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = (msg.get("content") or "").strip()
+        if not role or not content:
+            continue
+        if merged and merged[-1]["role"] == role:
+            merged[-1] = {"role": role, "content": f"{merged[-1]['content']}\n{content}"}
+        else:
+            merged.append({"role": role, "content": content})
+    if require_user_first:
+        while merged and merged[0]["role"] != "user":
+            merged.pop(0)
+    return merged
 
 
 def get_ai_response(
@@ -284,9 +368,19 @@ def get_ai_response(
     knowledge: str,
     free_ranges: list[dict] | None = None,
     detected_lang: str | None = None,
+    pending_preview: dict | None = None,
 ) -> str:
-    system_prompt = build_system_prompt(config, knowledge, free_ranges, detected_lang)
-    messages = history + [{"role": "user", "content": user_message}]
+    system_prompt = build_system_prompt(
+        config,
+        knowledge,
+        free_ranges,
+        detected_lang,
+        pending_preview=pending_preview,
+    )
+    messages = _merge_consecutive_messages(
+        history + [{"role": "user", "content": user_message}],
+        require_user_first=(_PROVIDER == "anthropic"),
+    )
     client = get_client()
     model = _model()
     if _PROVIDER == "anthropic":

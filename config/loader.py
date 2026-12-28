@@ -9,14 +9,18 @@ class ConfigError(Exception):
 
 
 def _substitute_env_vars(value: str) -> str:
-    """Replace ${VAR_NAME} with environment variable values."""
+    """Replace ${VAR_NAME} (or ${VAR_NAME:-default}) with environment variable values."""
     pattern = re.compile(r'\$\{([^}]+)\}')
 
     def replace(match):
-        var_name = match.group(1)
-        val = os.environ.get(var_name)
+        expr = match.group(1)
+        if ":-" in expr:
+            var_name, default = expr.split(":-", 1)
+            val = os.environ.get(var_name)
+            return default if val is None else val
+        val = os.environ.get(expr)
         if val is None:
-            raise ConfigError(f"Environment variable '{var_name}' not set (referenced in config.yaml)")
+            raise ConfigError(f"Environment variable '{expr}' not set (referenced in config.yaml)")
         return val
 
     return pattern.sub(replace, value)
@@ -33,13 +37,48 @@ def _substitute_in_obj(obj):
     return obj
 
 
+def parse_hosts(raw) -> list[dict[str, str]]:
+    """
+    Parse hosts from either a YAML list of dicts or a comma/semicolon-separated string.
+    Accepted string items: "Name:+39 3331234567" or "+39 3331234567".
+    """
+    if isinstance(raw, list):
+        return [h for h in raw if isinstance(h, dict) and (h.get("phone") or "").strip()]
+    if not isinstance(raw, str):
+        return []
+    hosts: list[dict[str, str]] = []
+    for idx, chunk in enumerate(re.split(r"[,;]", raw), start=1):
+        entry = chunk.strip()
+        if not entry:
+            continue
+        if ":" in entry:
+            left, right = (part.strip() for part in entry.split(":", 1))
+            if left and right:
+                if left.startswith("+") or left[0].isdigit():
+                    phone, name = left, right
+                else:
+                    name, phone = left, right
+            else:
+                phone = left or right
+                name = f"Host {idx}"
+        else:
+            phone = entry
+            name = f"Host {idx}"
+        if phone:
+            hosts.append({"phone": phone, "name": name})
+    return hosts
+
+
 def load_config(path: Path = None) -> dict:
     if path is None:
         path = Path("config.yaml")
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise ConfigError(f"Config file not found: {path}")
 
     raw = yaml.safe_load(text)
-    return _substitute_in_obj(raw)
+    config = _substitute_in_obj(raw)
+    if isinstance(config, dict) and "hosts" in config:
+        config["hosts"] = parse_hosts(config["hosts"])
+    return config

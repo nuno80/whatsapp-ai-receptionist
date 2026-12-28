@@ -6,20 +6,12 @@ modules:
   booking: true
   reminders: true
 
-whatsapp:
-  phone_number_id: "${WHATSAPP_PHONE_NUMBER_ID}"
-  verify_token: "${WHATSAPP_VERIFY_TOKEN}"
-
 bot_persona:
   name: "Giulia"
   tone: "cordiale-professionale"
   declares_as_ai: true
 
-hosts:
-  - phone: "+39 3392937505"
-    name: "Maria"
-  - phone: "+39 3666820068"
-    name: "Armando"
+hosts: "${HOST_PHONES:-}"
 
 booking:
   max_guests: 2

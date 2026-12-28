@@ -6,6 +6,8 @@ import httpx
 
 ROME_TZ = ZoneInfo("Europe/Rome")
 SUPPORTED_LANGS = ("it", "en", "es", "fr", "de")
+AVAILABILITY_HORIZON_DAYS = 90
+DEFAULT_MIN_NIGHTS = 2
 _RETRYABLE_STATUS = frozenset({502, 503, 504})
 
 _MONTHS: dict[str, tuple[str, ...]] = {
@@ -67,14 +69,17 @@ def format_eur(cents: int) -> str:
 
 def compute_free_ranges(
     blocked: list[tuple[str, str]] | list[list[str]],
-    days_ahead: int = 90,
+    days_ahead: int = AVAILABILITY_HORIZON_DAYS,
     today: date | None = None,
+    min_nights: int = DEFAULT_MIN_NIGHTS,
 ) -> list[dict[str, str]]:
     """
-    Compute contiguous free stay intervals [start, end] from half-open [check_in, check_out)
-    blocked ranges. Check-out morning (10:00) is free for same-day check-in (15:00).
+    Compute contiguous free stay intervals [start, end] of at least min_nights
+    from half-open [check_in, check_out) blocked ranges.
+    Check-out morning (10:00) is free for same-day check-in (15:00).
     """
-    if days_ahead <= 0:
+    min_nights = max(1, int(min_nights))
+    if days_ahead < min_nights:
         return []
 
     start_day = today or datetime.now(ROME_TZ).date()
@@ -106,10 +111,11 @@ def compute_free_ranges(
             if range_start is None:
                 range_start = d
         elif range_start is not None:
-            ranges.append({"start": range_start.isoformat(), "end": d.isoformat()})
+            if (d - range_start).days >= min_nights:
+                ranges.append({"start": range_start.isoformat(), "end": d.isoformat()})
             range_start = None
 
-    if range_start is not None:
+    if range_start is not None and (end_day - range_start).days >= min_nights:
         ranges.append({"start": range_start.isoformat(), "end": end_day.isoformat()})
 
     return ranges
