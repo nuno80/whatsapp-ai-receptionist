@@ -1,4 +1,5 @@
 import logging
+import os
 
 from core.bnb_api import format_date_long, normalize_lang
 
@@ -64,10 +65,21 @@ def format_reminder_message(booking: dict, config: dict | None = None) -> str:
 
 async def send_reminders(config: dict, bnb_api, wa_client) -> int:
     """
-    Fetch due bookings from bnb-roma Postgres, send localized WhatsApp reminders,
-    and mark each sent booking via mark_reminder_sent (preventing double sends).
+    Fetch due bookings from bnb-roma Postgres, send localized WhatsApp reminders
+    (via approved Meta template when configured, else send_text fallback),
+    and mark each sent booking via mark_reminder_sent only after delivery succeeds.
     """
-    hours_before = config.get("reminders", {}).get("hours_before", 48)
+    reminders_cfg = (config or {}).get("reminders") or {}
+    hours_before = reminders_cfg.get("hours_before", 48)
+    template_name = (
+        os.environ.get("WA_TEMPLATE_REMINDER")
+        or reminders_cfg.get("template_name")
+        or ""
+    ).strip()
+    booking_cfg = (config or {}).get("booking") or {}
+    checkin_time = booking_cfg.get("checkin_time", "15:00")
+    checkout_time = booking_cfg.get("checkout_time", "10:00")
+
     bookings = await bnb_api.get_due_reminders(hours=hours_before)
     sent = 0
 
@@ -78,9 +90,20 @@ async def send_reminders(config: dict, bnb_api, wa_client) -> int:
             logger.warning("Skipping reminder with missing phone or id: %s", booking_id)
             continue
 
-        msg = format_reminder_message(booking, config)
+        lang = normalize_lang(booking.get("locale"))
         try:
-            await wa_client.send_text(phone, msg)
+            if template_name:
+                guest_name = (booking.get("guestName") or "").strip() or ("Ospite" if lang == "it" else "Guest")
+                checkin_date = format_date_long(booking.get("checkIn", ""), lang)
+                await wa_client.send_template(
+                    phone,
+                    template_name,
+                    language_code=lang,
+                    body_params=[guest_name, checkin_date, checkin_time, checkout_time],
+                )
+            else:
+                msg = format_reminder_message(booking, config)
+                await wa_client.send_text(phone, msg)
             await bnb_api.mark_reminder_sent(booking_id)
             sent += 1
             logger.info("Reminder sent to %s for booking %s (lang=%s)", phone, booking_id, booking.get("locale"))

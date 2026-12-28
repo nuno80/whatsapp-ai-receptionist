@@ -1,9 +1,6 @@
 import os
 import pytest
 import httpx
-from dotenv import load_dotenv
-
-load_dotenv()
 
 @pytest.mark.asyncio
 async def test_xai_api_key():

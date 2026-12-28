@@ -91,3 +91,72 @@ async def test_send_reminders_does_not_mark_sent_when_whatsapp_fails():
 
     assert sent == 0
     bnb_api.mark_reminder_sent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_reminders_uses_meta_template_when_configured(monkeypatch):
+    monkeypatch.setenv("WA_TEMPLATE_REMINDER", "bnb_checkin_reminder")
+    config = {
+        "booking": {"checkin_time": "15:00", "checkout_time": "10:00"},
+        "reminders": {"hours_before": 48},
+    }
+    bnb_api = MagicMock()
+    bnb_api.get_due_reminders = AsyncMock(return_value=[
+        {
+            "id": "44444444-4444-4444-4444-444444444444",
+            "locale": "en",
+            "checkIn": "2026-06-10",
+            "checkOut": "2026-06-13",
+            "guestName": "Jane",
+            "guestPhone": "447700900123",
+        }
+    ])
+    bnb_api.mark_reminder_sent = AsyncMock(return_value={"ok": True})
+
+    wa = MagicMock()
+    wa.send_template = AsyncMock()
+    wa.send_text = AsyncMock()
+
+    sent = await send_reminders(config, bnb_api, wa)
+
+    assert sent == 1
+    wa.send_template.assert_awaited_once_with(
+        "447700900123",
+        "bnb_checkin_reminder",
+        language_code="en",
+        body_params=["Jane", "10 June 2026", "15:00", "10:00"],
+    )
+    wa.send_text.assert_not_awaited()
+    bnb_api.mark_reminder_sent.assert_awaited_once_with("44444444-4444-4444-4444-444444444444")
+
+
+@pytest.mark.asyncio
+async def test_send_reminders_does_not_mark_sent_on_meta_http_error(httpx_mock, monkeypatch):
+    from core.whatsapp import WhatsAppClient
+
+    monkeypatch.delenv("WA_TEMPLATE_REMINDER", raising=False)
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        status_code=400,
+        json={"error": {"code": 131047, "message": "24h window expired"}},
+    )
+    config = {"reminders": {"hours_before": 48, "template_name": "checkin_48h"}}
+    bnb_api = MagicMock()
+    bnb_api.get_due_reminders = AsyncMock(return_value=[
+        {
+            "id": "55555555-5555-5555-5555-555555555555",
+            "locale": "it",
+            "checkIn": "2026-06-10",
+            "checkOut": "2026-06-13",
+            "guestName": "Mario",
+            "guestPhone": "393331234567",
+        }
+    ])
+    bnb_api.mark_reminder_sent = AsyncMock()
+
+    wa = WhatsAppClient(phone_number_id="123", access_token="token")
+    sent = await send_reminders(config, bnb_api, wa)
+    await wa.aclose()
+
+    assert sent == 0
+    bnb_api.mark_reminder_sent.assert_not_awaited()

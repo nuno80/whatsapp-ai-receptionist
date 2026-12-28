@@ -121,15 +121,22 @@ def _require_env(name: str) -> str:
         raise RuntimeError(f"Missing required env var '{name}' for LLM_PROVIDER='{_PROVIDER}'.")
 
 
+LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "30"))
+
+
 def get_client() -> anthropic.Anthropic | openai.OpenAI:
     global _client
     if _client is None:
         if _PROVIDER == "anthropic":
-            _client = anthropic.Anthropic(api_key=_require_env("ANTHROPIC_API_KEY"))
+            _client = anthropic.Anthropic(
+                api_key=_require_env("ANTHROPIC_API_KEY"),
+                timeout=LLM_TIMEOUT,
+            )
         else:
             _client = openai.OpenAI(
                 base_url=os.environ.get("LLM_BASE_URL", "https://integrate.api.nvidia.com/v1"),
                 api_key=_require_env("LLM_API_KEY") if os.environ.get("LLM_API_KEY") else _require_env("NVIDIA_API_KEY"),
+                timeout=LLM_TIMEOUT,
             )
     return _client
 

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -5,6 +6,7 @@ import httpx
 
 ROME_TZ = ZoneInfo("Europe/Rome")
 SUPPORTED_LANGS = ("it", "en", "es", "fr", "de")
+_RETRYABLE_STATUS = frozenset({502, 503, 504})
 
 _MONTHS: dict[str, tuple[str, ...]] = {
     "it": (
@@ -116,10 +118,19 @@ def compute_free_ranges(
 class BnbApiClient:
     """Async HTTP client for the bnb-roma Next.js backend."""
 
-    def __init__(self, base_url: str, internal_secret: str, timeout: float = 15.0):
+    def __init__(
+        self,
+        base_url: str,
+        internal_secret: str,
+        timeout: float = 15.0,
+        max_retries: int = 2,
+        retry_backoff: float = 0.25,
+    ):
         self._base_url = (base_url or "").strip().rstrip("/")
         self._secret = (internal_secret or "").strip()
         self._client = httpx.AsyncClient(timeout=timeout)
+        self._max_retries = max_retries
+        self._retry_backoff = retry_backoff
 
     def _require_configured(self) -> None:
         if not self._base_url:
@@ -135,10 +146,18 @@ class BnbApiClient:
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         self._require_configured()
         url = f"{self._base_url}{path}"
-        try:
-            return await self._client.request(method, url, **kwargs)
-        except httpx.HTTPError as exc:
-            raise BnbApiError(f"HTTP error calling {path}: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                resp = await self._client.request(method, url, **kwargs)
+                if resp.status_code not in _RETRYABLE_STATUS or attempt == self._max_retries:
+                    return resp
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt == self._max_retries:
+                    raise BnbApiError(f"HTTP error calling {path}: {exc}") from exc
+            await asyncio.sleep(self._retry_backoff * (attempt + 1))
+        raise BnbApiError(f"HTTP error calling {path}: {last_exc}") from last_exc
 
     @staticmethod
     def _parse_json(resp: httpx.Response, path: str) -> dict:

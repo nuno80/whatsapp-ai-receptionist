@@ -179,6 +179,48 @@ async def test_unauthorized_raises_bnb_api_error(httpx_mock):
         status_code=401,
         json={"error": "Non autorizzato"},
     )
-    api = BnbApiClient("https://bnb.example.com", "wrong")
+    api = BnbApiClient("https://bnb.example.com", "wrong", retry_backoff=0)
     with pytest.raises(BnbApiError):
         await api.get_due_reminders(48)
+    await api.aclose()
+    assert len(httpx_mock.get_requests()) == 1
+
+
+@pytest.mark.asyncio
+async def test_retries_on_503_and_recovers(httpx_mock):
+    httpx_mock.add_response(
+        method="GET",
+        url="https://bnb.example.com/api/availability",
+        status_code=503,
+        json={"error": "upstream unavailable"},
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url="https://bnb.example.com/api/availability",
+        status_code=200,
+        json={"blocked": [["2026-07-01", "2026-07-03"]], "dbReady": True},
+    )
+    api = BnbApiClient("https://bnb.example.com", "sec-123", max_retries=2, retry_backoff=0)
+    blocked = await api.get_blocked_ranges()
+    await api.aclose()
+    assert blocked == [("2026-07-01", "2026-07-03")]
+    assert len(httpx_mock.get_requests()) == 2
+
+
+@pytest.mark.asyncio
+async def test_retries_on_network_error_and_recovers(httpx_mock):
+    import httpx
+
+    httpx_mock.add_exception(httpx.ConnectError("transient reset"))
+    httpx_mock.add_response(
+        method="GET",
+        url="https://bnb.example.com/api/availability",
+        status_code=200,
+        json={"blocked": [], "dbReady": True},
+    )
+    api = BnbApiClient("https://bnb.example.com", "sec-123", max_retries=2, retry_backoff=0)
+    blocked = await api.get_blocked_ranges()
+    await api.aclose()
+    assert blocked == []
+    assert len(httpx_mock.get_requests()) == 2
+    assert api._client.is_closed is True
