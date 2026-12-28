@@ -58,3 +58,60 @@ def test_detect_language_first_message_all_five_languages():
 def test_detect_language_ambiguous_uses_fallback():
     assert detect_language("10-13", fallback=None) is None
     assert detect_language("2", fallback="en") == "en"
+
+
+def test_extract_intent_fenced_json_without_index_mismatch():
+    response = (
+        "Certo, controllo subito!\n"
+        "```json\n"
+        '{"intent": "booking_preview", "checkin": "2026-07-10", "checkout": "2026-07-13", '
+        '"guests": 2, "user_name": "Mario Rossi", "lang": "it"}\n'
+        "```"
+    )
+    intent, visible = extract_booking_intent(response)
+    assert intent is not None
+    assert intent["intent"] == "booking_preview"
+    assert visible == "Certo, controllo subito!"
+    assert "{" not in visible and "```" not in visible
+
+
+def test_extract_intent_rejects_missing_or_invalid_required_fields():
+    bad_cases = [
+        'Dimmi le date. {"intent": "booking_preview", "checkin": "2026-07-10"}',
+        'Controllo. {"intent": "booking_preview", "checkin": "2026-02-31", "checkout": "2026-03-02"}',
+        'Procedo. {"intent": "booking_checkout", "checkin": "2026-07-10", "checkout": "2026-07-13"}',
+        'Avviso gli host. {"intent": "host_handoff", "reason": "unknown_reason"}',
+        'Ok. {"intent": "bogus_intent"}',
+    ]
+    for resp in bad_cases:
+        intent, visible = extract_booking_intent(resp)
+        assert intent is None
+        assert "intent" not in visible
+
+
+def test_merge_consecutive_user_messages_for_anthropic(mocker):
+    from core import ai as ai_mod
+
+    fake_client = mocker.MagicMock()
+    fake_client.messages.create.return_value = mocker.MagicMock(
+        content=[mocker.MagicMock(text="Ciao!")]
+    )
+    mocker.patch.object(ai_mod, "_PROVIDER", "anthropic")
+    mocker.patch.object(ai_mod, "get_client", return_value=fake_client)
+
+    history = [
+        {"role": "assistant", "content": "Proactive note"},
+        {"role": "user", "content": "Primo messaggio"},
+        {"role": "user", "content": "Secondo messaggio"},
+    ]
+    out = ai_mod.get_ai_response(
+        user_message="Terzo messaggio",
+        history=history,
+        config={"client": {"name": "B&B Roma"}, "modules": {"booking": False}},
+        knowledge="",
+    )
+    assert out == "Ciao!"
+    sent_messages = fake_client.messages.create.call_args.kwargs["messages"]
+    assert sent_messages == [
+        {"role": "user", "content": "Primo messaggio\nSecondo messaggio\nTerzo messaggio"}
+    ]

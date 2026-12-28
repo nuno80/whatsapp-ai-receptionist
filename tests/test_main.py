@@ -57,6 +57,7 @@ def isolated_env(mocker, monkeypatch):
     mocker.patch("core.main.CONFIG", _test_config())
     mocker.patch("core.main.HISTORY", InMemoryHistory())
     mocker.patch("core.main._get_redis", return_value=None)
+    mocker.patch("core.main._seen_wamids", {})
     mocker.patch("core.main._guest_langs", {})
     mocker.patch("core.main._pending_previews", {})
     mocker.patch("core.main._message_locks", {})
@@ -193,7 +194,16 @@ def test_booking_preview_conflict_shows_alternatives(mocker, isolated_env):
 
 
 def test_booking_checkout_sends_stripe_link_directly_in_whatsapp(mocker, isolated_env):
+    from core.main import _save_pending_preview
+
     bnb_api, wa_send = isolated_env
+    _save_pending_preview("393331234567", {
+        "checkin": "2026-06-10",
+        "checkout": "2026-06-13",
+        "guests": 2,
+        "user_name": "Mario Rossi",
+        "lang": "it",
+    })
     bnb_api.create_booking.return_value = {
         "ok": True,
         "bookingId": "b-123",
@@ -590,3 +600,286 @@ def test_lifespan_closes_whatsapp_and_bnb_clients(mocker):
 
     wa_aclose.assert_awaited_once()
     bnb_mock.aclose.assert_awaited_once()
+
+
+def _post_raw_webhook(payload: dict | bytes):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return TestClient(app).post(
+        "/webhook",
+        content=body,
+        headers={"X-Hub-Signature-256": "sha256=ok", "Content-Type": "application/json"},
+    )
+
+
+def test_webhook_wamid_deduplication_in_memory_and_redis(mocker, isolated_env):
+    _, wa_send = isolated_env
+    mock_ai = mocker.patch("core.main.get_ai_response", return_value="Ciao!")
+    payload = {
+        "entry": [{"changes": [{"value": {"messages": [
+            {"id": "wamid.dup1", "from": "393331234567", "type": "text", "text": {"body": "Ciao"}}
+        ]}}]}]
+    }
+
+    assert _post_raw_webhook(payload).status_code == 200
+    assert _post_raw_webhook(payload).status_code == 200
+    assert mock_ai.call_count == 1
+    assert wa_send.await_count == 1
+
+    # Redis SET NX EX 86400 path
+    fake_redis = mocker.MagicMock()
+    fake_redis.set.side_effect = [True, False]
+    mocker.patch("core.main._get_redis", return_value=fake_redis)
+    from core.main import _claim_wamid
+
+    assert _claim_wamid("wamid.redis1") is True
+    assert _claim_wamid("wamid.redis1") is False
+    fake_redis.set.assert_any_call("wamid:wamid.redis1", "1", nx=True, ex=86400)
+
+
+def test_webhook_iterates_all_entries_changes_and_messages(mocker, isolated_env):
+    _, wa_send = isolated_env
+    mocker.patch("core.main.get_ai_response", side_effect=["R1", "R2", "R3"])
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {"value": {"statuses": [{"status": "delivered"}]}},
+                    {
+                        "value": {
+                            "messages": [
+                                {"id": "wamid.m1", "from": "393331111111", "type": "text", "text": {"body": "Uno"}},
+                                {"id": "wamid.m2", "from": "393332222222", "type": "text", "text": {"body": "Due"}},
+                            ]
+                        }
+                    },
+                ]
+            },
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {"id": "wamid.m3", "from": "393333333333", "type": "text", "text": {"body": "Tre"}},
+                            ]
+                        }
+                    }
+                ]
+            },
+        ]
+    }
+
+    resp = _post_raw_webhook(payload)
+    assert resp.status_code == 200
+    assert [c.args for c in wa_send.call_args_list] == [
+        ("393331111111", "R1"),
+        ("393332222222", "R2"),
+        ("393333333333", "R3"),
+    ]
+
+
+def test_webhook_normalizes_phone_and_reset_guest_normalizes_phone(mocker, isolated_env):
+    from core import main as main_mod
+
+    _, wa_send = isolated_env
+    mocker.patch("core.main.INTERNAL_SECRET", "  exact-secret  ")
+    mocker.patch("core.main.get_ai_response", return_value="Ciao!")
+
+    resp = _post_message_from("+39 333 123 4567", "Ciao, avete disponibilità?")
+    assert resp.status_code == 200
+    # History and language stored under normalized key
+    assert len(main_mod.HISTORY.get("393331234567")) == 2
+    assert main_mod._get_guest_lang("393331234567") == "it"
+    wa_send.assert_awaited_once_with("393331234567", "Ciao!")
+
+    reset_resp = client.post(
+        "/internal/reset-guest",
+        json={"phone": "+39 333 123 4567"},
+        headers={"X-Internal-Secret": "exact-secret"},
+    )
+    assert reset_resp.status_code == 200
+    assert reset_resp.json()["phone"] == "393331234567"
+    assert "history" in reset_resp.json()["cleaned"]
+    assert main_mod.HISTORY.get("393331234567") == []
+
+
+def test_webhook_and_reset_guest_invalid_json_returns_400(mocker, isolated_env):
+    mocker.patch("core.main.INTERNAL_SECRET", "exact-secret")
+    resp_wh = _post_raw_webhook(b"{invalid-json")
+    assert resp_wh.status_code == 400
+
+    resp_reset = client.post(
+        "/internal/reset-guest",
+        content=b"{invalid-json",
+        headers={"X-Internal-Secret": "exact-secret", "Content-Type": "application/json"},
+    )
+    assert resp_reset.status_code == 400
+
+
+def test_webhook_reaction_ignored_silently(mocker, isolated_env):
+    _, wa_send = isolated_env
+    mock_ai = mocker.patch("core.main.get_ai_response")
+    payload = {
+        "entry": [{"changes": [{"value": {"messages": [
+            {"id": "wamid.react1", "from": "393331234567", "type": "reaction", "reaction": {"emoji": "👍"}}
+        ]}}]}]
+    }
+
+    resp = _post_raw_webhook(payload)
+    assert resp.status_code == 200
+    wa_send.assert_not_awaited()
+    mock_ai.assert_not_called()
+
+
+def test_message_lock_uuid_token_prevents_releasing_newer_lock_and_skips_history_append(mocker, isolated_env):
+    import time as time_mod
+    from core import main as main_mod
+
+    # Slow worker holding old token cannot release a newer lock
+    tok1 = main_mod._acquire_message_lock("393331234567", ttl=1)
+    assert tok1
+    main_mod._message_locks["393331234567"] = (tok1, time_mod.time() - 1)
+    tok2 = main_mod._acquire_message_lock("393331234567", ttl=15)
+    assert tok2 and tok2 != tok1
+    main_mod._release_message_lock("393331234567", tok1)
+    assert main_mod._message_locks["393331234567"][0] == tok2
+
+    # Locked request does NOT append a non-atomic user turn to HISTORY
+    resp = _post_message_from("393331234567", "Messaggio durante lock")
+    assert resp.status_code == 200
+    assert main_mod.HISTORY.get("393331234567") == []
+
+    # Release with correct token clears lock
+    main_mod._release_message_lock("393331234567", tok2)
+    assert "393331234567" not in main_mod._message_locks
+
+    # Redis release uses atomic Lua eval with token
+    fake_redis = mocker.MagicMock()
+    fake_redis.set.return_value = True
+    mocker.patch("core.main._get_redis", return_value=fake_redis)
+    rtok = main_mod._acquire_message_lock("393339999999", ttl=15)
+    main_mod._release_message_lock("393339999999", rtok)
+    fake_redis.eval.assert_called_once_with(main_mod._RELEASE_LOCK_LUA, 1, "msg_lock:393339999999", rtok)
+
+
+def test_in_memory_fallback_ttl_and_bounded_eviction(mocker, isolated_env):
+    import time as time_mod
+    from core import main as main_mod
+
+    now = time_mod.time()
+    store = {"old": ("a", now - 10), "live1": ("b", now + 60), "live2": ("c", now + 60)}
+    main_mod._prune_ttl_map(store, now, max_entries=2)
+    assert "old" not in store
+    assert len(store) == 1
+
+    main_mod._pending_previews["393331234567"] = ({"checkin": "2026-06-10"}, now - 1)
+    assert main_mod._get_pending_preview("393331234567") is None
+
+
+def test_infer_pay_mode_handles_percent_signs():
+    from core.main import _infer_pay_mode
+
+    assert _infer_pay_mode("30%") == "deposit"
+    assert _infer_pay_mode("Scelgo il 30 %.") == "deposit"
+    assert _infer_pay_mode("100%") == "stripe"
+    assert _infer_pay_mode("Pago 100%!") == "stripe"
+    assert _infer_pay_mode("130%") is None
+
+
+def test_preview_does_not_inject_system_note_into_history_and_format_recap_is_keyerror_safe(mocker, isolated_env):
+    from core import main as main_mod
+
+    bnb_api, _ = isolated_env
+    bnb_api.get_quote.return_value = {
+        "ok": True, "nights": 2, "guests": 2, "baseCents": 24000, "discountCents": 0,
+        "cleaningCents": 2500, "taxCents": 2400, "totalCents": 28900, "depositCents": 8670,
+    }
+    mock_ai = mocker.patch("core.main.get_ai_response", return_value=(
+        'Verifico. {"intent": "booking_preview", "checkin": "2026-06-10", '
+        '"checkout": "2026-06-12", "guests": 2, "user_name": "Mario Rossi", "lang": "it"}'
+    ))
+
+    assert _post_message_from("393331234567", "Prenota 10-12 giugno").status_code == 200
+    hist = main_mod.HISTORY.get("393331234567")
+    assert all("[SYSTEM NOTE" not in m["content"] for m in hist)
+
+    # Next turn passes pending_preview to get_ai_response
+    mock_ai.return_value = "Perfetto!"
+    assert _post_message_from("393331234567", "Ok grazie").status_code == 200
+    assert mock_ai.call_args.kwargs["pending_preview"]["checkin"] == "2026-06-10"
+
+    # _format_preview_recap does not raise KeyError when checkin/checkout missing
+    recap = main_mod._format_preview_recap({}, {"nights": 2, "guests": 2, "baseCents": 20000, "totalCents": 20000, "depositCents": 6000}, "it")
+    assert "*Riepilogo soggiorno*" in recap
+
+
+def test_preview_and_checkout_ask_name_instead_of_ospite_and_requote_on_mismatch(mocker, isolated_env):
+    from core.main import _save_pending_preview
+
+    bnb_api, wa_send = isolated_env
+    bnb_api.get_quote.return_value = {
+        "ok": True, "nights": 3, "guests": 2, "baseCents": 36000, "discountCents": 0,
+        "cleaningCents": 2500, "taxCents": 3600, "totalCents": 42100, "depositCents": 12630,
+    }
+
+    # Missing user_name in booking_preview -> asks for full name instead of falling back to "Ospite"
+    mocker.patch("core.main.get_ai_response", return_value=(
+        'Ok. {"intent": "booking_preview", "checkin": "2026-06-10", '
+        '"checkout": "2026-06-13", "guests": 2, "lang": "it"}'
+    ))
+    assert _post_message_from("393331234567", "Vorrei dal 10 al 13 giugno").status_code == 200
+    assert "nome e cognome" in wa_send.call_args.args[1].lower()
+    bnb_api.get_quote.assert_not_awaited()
+
+    # Checkout params differ from saved preview -> re-quotes and sends preview without creating booking
+    wa_send.reset_mock()
+    _save_pending_preview("393331234567", {
+        "checkin": "2026-06-10", "checkout": "2026-06-12", "guests": 2, "user_name": "Mario Rossi", "lang": "it"
+    })
+    mocker.patch("core.main.get_ai_response", return_value=(
+        'Ok. {"intent": "booking_checkout", "checkin": "2026-06-10", '
+        '"checkout": "2026-06-13", "guests": 2, "user_name": "Mario Rossi", "pay_mode": "deposit", "lang": "it"}'
+    ))
+    assert _post_message_from("393331234567", "Facciamo fino al 13 con acconto 30%").status_code == 200
+    bnb_api.create_booking.assert_not_awaited()
+    bnb_api.get_quote.assert_awaited_once_with("2026-06-10", "2026-06-13", 2)
+    assert "13 giugno 2026" in wa_send.call_args.args[1]
+
+
+def test_host_handoff_multiple_bookings_lists_all_to_guest(mocker, isolated_env):
+    bnb_api, wa_send = isolated_env
+    bnb_api.find_bookings_by_phone.return_value = [
+        {"id": "b-1", "checkIn": "2026-06-20", "checkOut": "2026-06-23", "guests": 2, "guestName": "Mario Rossi", "payMode": "deposit", "totalCents": 42100},
+        {"id": "b-2", "checkIn": "2026-07-10", "checkOut": "2026-07-14", "guests": 2, "guestName": "Mario Rossi", "payMode": "stripe", "totalCents": 55000},
+    ]
+    mocker.patch("core.main.get_ai_response", return_value=(
+        'Avviso gli host. {"intent": "host_handoff", "reason": "modification", '
+        '"details": "Modifica date", "lang": "it"}'
+    ))
+
+    resp = _post_message_from("393331234567", "Vorrei modificare la prenotazione")
+    assert resp.status_code == 200
+    guest_msg = wa_send.call_args_list[-1].args[1]
+    assert "2 prenotazioni confermate" in guest_msg
+    assert "20 giugno 2026" in guest_msg
+    assert "10 luglio 2026" in guest_msg
+
+
+def test_audio_log_redacts_transcript_and_masks_phone(mocker, isolated_env, caplog):
+    import logging
+
+    _, _ = isolated_env
+    mocker.patch("core.main.WA.download_media", new_callable=mocker.AsyncMock, return_value=(b"ogg", "audio/ogg"))
+    mocker.patch("core.main.transcribe_audio", return_value="Secret private audio transcript text")
+    mocker.patch("core.main.get_ai_response", return_value="Capito!")
+
+    payload = {
+        "entry": [{"changes": [{"value": {"messages": [
+            {"id": "wamid.aud1", "from": "393331234567", "type": "audio", "audio": {"id": "media-1"}}
+        ]}}]}]
+    }
+    with caplog.at_level(logging.INFO, logger="core.main"):
+        resp = _post_raw_webhook(payload)
+    assert resp.status_code == 200
+    assert "Secret private audio transcript" not in caplog.text
+    assert "393331234567" not in caplog.text
+    assert "***4567" in caplog.text

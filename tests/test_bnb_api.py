@@ -24,13 +24,26 @@ def test_compute_free_ranges_preserves_same_day_turnover():
     ]
 
 
-def test_compute_free_ranges_back_to_back_bookings_no_gap():
+def test_compute_free_ranges_back_to_back_bookings_excludes_1_night_gap():
     blocked = [("2026-06-02", "2026-06-05"), ("2026-06-05", "2026-06-08")]
     ranges = compute_free_ranges(blocked, days_ahead=10, today=date(2026, 6, 1))
     assert ranges == [
+        {"start": "2026-06-08", "end": "2026-06-11"},
+    ]
+    # Explicit min_nights=1 still includes the 1-night gap
+    ranges_1 = compute_free_ranges(blocked, days_ahead=10, today=date(2026, 6, 1), min_nights=1)
+    assert ranges_1 == [
         {"start": "2026-06-01", "end": "2026-06-02"},
         {"start": "2026-06-08", "end": "2026-06-11"},
     ]
+
+
+def test_compute_free_ranges_excludes_short_middle_and_tail_gaps():
+    blocked = [("2026-06-01", "2026-06-03"), ("2026-06-04", "2026-06-08"), ("2026-06-10", "2026-06-11")]
+    # Gaps: 03->04 (1n excluded), 08->10 (2n kept), 11->12 (1n excluded)
+    ranges = compute_free_ranges(blocked, days_ahead=11, today=date(2026, 6, 1), min_nights=2)
+    assert ranges == [{"start": "2026-06-08", "end": "2026-06-10"}]
+    assert compute_free_ranges([], days_ahead=1, today=date(2026, 6, 1), min_nights=2) == []
 
 
 def test_compute_free_ranges_fully_blocked():

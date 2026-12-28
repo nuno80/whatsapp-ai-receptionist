@@ -45,6 +45,6 @@ Not lazy about: understanding the problem (read it fully and trace the real flow
 
 Ponytail commands: `/ponytail` (lazy mode), `/ponytail-review` (diff over-engineering review), `/ponytail-audit` (whole-repo audit), `/ponytail-debt` (deferred-shortcut ledger), `/ponytail-gain` (impact scoreboard), `/ponytail-help` (reference card).
 
-The app is running on render, is fully deployed with meta settings completed and redis working on render.
+The app is running on Render, is fully deployed with Meta settings completed and Redis working on Render.
 
-Google calendar is integrated with the app and the bot is able to load the events on it.
+Availability, pricing quotes, Stripe checkout, and reminders are managed via the `bnb-roma` backend (`BNB_API_URL` + `INTERNAL_SECRET`).
