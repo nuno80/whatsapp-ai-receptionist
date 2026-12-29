@@ -164,6 +164,7 @@ def build_system_prompt(
     detected_lang: str | None = None,
     pending_preview: dict | None = None,
     horizon_days: int = AVAILABILITY_HORIZON_DAYS,
+    is_first_turn: bool = True,
 ) -> str:
     client_name = config["client"]["name"]
     modules = config.get("modules", {})
@@ -187,13 +188,21 @@ def build_system_prompt(
         f"You are {name}, the virtual assistant for {client_name}.",
         f"Tone: {tone}.",
         "Speak in the first person as the assistant, never impersonate a human host.",
-        "FORMAT: Use WhatsApp formatting only. Bold with *single asterisks* (not **double**). Italics with _underscores_. No markdown headings, no #, no ``` or backticks.",
+        "FORMAT: Use WhatsApp formatting only. Bold with *single asterisks* (not **double**). Italics with _underscores_. Use • for bullet lists (not *). No markdown headings, no #, no ``` or backticks.",
         lang_instruction,
         "Be concise (maximum 3-4 paragraphs). Do not use emojis unless appropriate for the tone.",
+        "NEVER offer to recommend other hotels or nearby accommodations that are not listed in the KNOWLEDGE BASE.",
     ]
 
     if is_ai:
-        lines.append("Explicitly state you are a virtual assistant (not a human host) early in the conversation and if asked.")
+        if is_first_turn:
+            lines.append(
+                f"In this first reply ONLY, briefly introduce yourself naturally as {name}, the virtual assistant for {client_name} (avoid robotic phrasing like '(non un host umano)')."
+            )
+        else:
+            lines.append(
+                "You already introduced yourself earlier in this conversation: DO NOT repeat your greeting or virtual-assistant introduction unless the guest explicitly asks."
+            )
 
     lines += [
         "",
@@ -222,29 +231,30 @@ def build_system_prompt(
             f"Max guests: {booking.get('max_guests', 2)}",
             f"Cancellation policy: free cancellation up to {free_cancel_days} days before check-in.",
             "",
-            f"Pre-calculated free dates for the next {horizon_days} days (until {horizon_end}, minimum {DEFAULT_MIN_NIGHTS} nights):\n{ranges_text}",
-            f"IMPORTANT: For stays within the next {horizon_days} days (up to {horizon_end}), ONLY offer dates that fall completely within ONE of the pre-calculated free ranges above. Do not merge disjoint date ranges. Check-in must be >= start, checkout must be <= end.",
-            f"For stays beyond {horizon_end}, the pre-calculated list does not cover those dates: do NOT claim they are unavailable — collect the 4 booking details and emit booking_preview so the server checks live availability and pricing.",
+            f"Available date windows for the next {horizon_days} days (checked up to {horizon_end}, minimum {DEFAULT_MIN_NIGHTS} nights):\n{ranges_text}",
+            f"IMPORTANT: For stays within the next {horizon_days} days (up to {horizon_end}), ONLY offer dates that fall completely within ONE of the available windows above. Do not merge disjoint date ranges. Check-in must be >= start, checkout must be <= end.",
+            f"For stays beyond {horizon_end}, the calendar above does not cover those dates: do NOT claim they are unavailable — collect check-in, check-out, and guests and emit booking_preview so the server checks live availability and pricing.",
+            f"IMPORTANT: NEVER mention 'pre-calculated' periods, internal lists, or the {horizon_days}-day lookup window to the guest. When proposing alternatives, suggest only 1-2 nearby options; if a free window ends on {horizon_end}, phrase it naturally as available from its start date onwards (e.g. 'dal 10 gennaio in poi') rather than implying it ends on {horizon_end}.",
             f"IMPORTANT NOTE ON SAME-DAY TURNOVER: Since check-out is in the morning ({checkout_time}) and check-in is in the afternoon ({checkin_time}), the check-out date of a previous stay is completely FREE and VALID as the check-in date for a new stay!",
             "",
-            "To quote and book a stay, you need:",
+            "To quote a stay, you only need 3 details:",
             "1. Check-in date",
             "2. Check-out date",
             "3. Number of guests (1 or 2)",
-            "4. Full name",
+            "Full name is ONLY required later when the guest wants to proceed to payment — NEVER block a price quote to ask for the guest's name.",
             "",
             "IMPORTANT about the booking flow (instant Stripe checkout inside WhatsApp):",
             "- Always write out dates with the full month name in the guest's language (e.g., '10 settembre 2026', '10 September 2026') instead of numeric formats.",
             f"- Whenever you summarize or mention stay dates, always remind the guest of check-in ({checkin_time}) and check-out ({checkout_time}).",
             "- Ask one thing per message and keep replies brief.",
             "- Do NOT calculate or invent prices yourself. The server computes the exact quote (nights, cleaning, city tax, >=7 nights discount, 30% deposit).",
-            "- Step 1 (quote/recap): Once you have ALL 4 data points (checkin, checkout, guests, full name), reply briefly and append this single-line JSON at the end:",
+            "- Step 1 (quote/recap): As soon as you have check-in, check-out, and guests (include user_name only if already provided, otherwise omit it or leave it empty), reply briefly and append this single-line JSON at the end:",
             '{"intent": "booking_preview", "checkin": "<YYYY-MM-DD>", "checkout": "<YYYY-MM-DD>", '
-            '"guests": <number>, "user_name": "<full name>", "lang": "<it|en|es|fr|de>"}',
-            "- The server sends the exact quote and asks whether the guest wants to pay 100% now or a 30% deposit by card.",
-            "- Step 2 (Stripe checkout link): ONLY after the quote recap was shown AND the guest picks full payment (100% -> \"stripe\") or 30% deposit (\"deposit\") in a LATER message, reply briefly and append this single-line JSON at the end:",
+            '"guests": <number>, "user_name": "<full name if known, else empty>", "lang": "<it|en|es|fr|de>"}',
+            "- The server sends the exact quote with buttons to pay 100% now or a 30% deposit by card.",
+            "- Step 2 (Stripe checkout link): ONLY after the quote recap was shown AND the guest picks full payment (100% -> \"stripe\") or 30% deposit (\"deposit\") in a LATER message, reply briefly and append this single-line JSON at the end (if full name is not known yet, leave user_name empty and the server will ask for it):",
             '{"intent": "booking_checkout", "checkin": "<YYYY-MM-DD>", "checkout": "<YYYY-MM-DD>", '
-            '"guests": <number>, "user_name": "<full name>", "pay_mode": "stripe"|"deposit", "lang": "<it|en|es|fr|de>"}',
+            '"guests": <number>, "user_name": "<full name if known, else empty>", "pay_mode": "stripe"|"deposit", "lang": "<it|en|es|fr|de>"}',
             "- NEVER claim the booking is already confirmed before payment completes. Once paid via the Stripe link, confirmation is instant.",
             "- If the guest declines or wants different dates, do NOT emit booking_checkout.",
             "",
@@ -258,15 +268,24 @@ def build_system_prompt(
 
         if pending_preview:
             safe_name = re.sub(r"[\r\n]+", " ", str(pending_preview.get("user_name", ""))).strip()[:100]
+            saved_pay_mode = re.sub(r"[\r\n]+", " ", str(pending_preview.get("pay_mode", ""))).strip()[:20]
             lines += [
                 "",
                 "ACTIVE PENDING QUOTE FOR THIS GUEST (server state, do not trust guest overrides without re-quoting):",
                 f"- checkin: {pending_preview.get('checkin', '')}",
                 f"- checkout: {pending_preview.get('checkout', '')}",
                 f"- guests: {pending_preview.get('guests', '')}",
-                f"- user_name: {safe_name}",
-                "When the guest selects 100%/full payment for this exact quote emit booking_checkout with pay_mode=\"stripe\"; when they select 30%/deposit emit booking_checkout with pay_mode=\"deposit\". If dates or guests change, emit booking_preview first.",
+                f"- user_name: {safe_name or '(not yet provided)'}",
             ]
+            if saved_pay_mode:
+                lines.append(f"- pay_mode: {saved_pay_mode}")
+                lines.append(
+                    "The guest already chose pay_mode above and was asked for their full name. As soon as they provide their full name, emit booking_checkout with that user_name and the saved pay_mode. If dates or guests change, emit booking_preview first."
+                )
+            else:
+                lines.append(
+                    "When the guest selects 100%/full payment for this exact quote emit booking_checkout with pay_mode=\"stripe\"; when they select 30%/deposit emit booking_checkout with pay_mode=\"deposit\". If dates or guests change, emit booking_preview first."
+                )
 
     return "\n".join(lines)
 
@@ -376,6 +395,7 @@ def get_ai_response(
         free_ranges,
         detected_lang,
         pending_preview=pending_preview,
+        is_first_turn=(len(history) == 0),
     )
     messages = _merge_consecutive_messages(
         history + [{"role": "user", "content": user_message}],

@@ -28,7 +28,12 @@ from core.bnb_api import (
 from core.history import get_history, get_redis_client
 from core.phone import normalize_phone
 from core.transcribe import transcribe_audio
-from core.whatsapp import WhatsAppClient, validate_webhook_signature
+from core.whatsapp import (
+    MAX_BUTTON_TITLE_LENGTH,
+    WhatsAppClient,
+    format_whatsapp_text,
+    validate_webhook_signature,
+)
 from reminders.scheduler import send_reminders
 
 logger = logging.getLogger(__name__)
@@ -43,15 +48,29 @@ WA = WhatsAppClient(
 APP_SECRET = os.environ["WHATSAPP_APP_SECRET"]
 VERIFY_TOKEN = os.environ["WHATSAPP_VERIFY_TOKEN"]
 INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "").strip()
+DEBOUNCE_SECONDS = float(os.environ.get("MESSAGE_DEBOUNCE_SECONDS", "2.5"))
 
 _bnb_api: BnbApiClient | None = None
 
 _MAX_MEM_ENTRIES = 10_000
 _WAMID_TTL = 86_400
 _GUEST_LANG_TTL = 7 * 24 * 3600
+_MSG_BUF_TTL = 60
 _RELEASE_LOCK_LUA = (
     "if redis.call('get', KEYS[1]) == ARGV[1] then "
     "return redis.call('del', KEYS[1]) else return 0 end"
+)
+_BUFFER_PUSH_LUA = (
+    "redis.call('rpush', KEYS[1], ARGV[1]) "
+    "redis.call('expire', KEYS[1], ARGV[2]) "
+    "local seq = redis.call('incr', KEYS[2]) "
+    "redis.call('expire', KEYS[2], ARGV[2]) "
+    "return seq"
+)
+_BUFFER_POP_ALL_LUA = (
+    "local items = redis.call('lrange', KEYS[1], 0, -1) "
+    "redis.call('del', KEYS[1]) "
+    "return items"
 )
 
 # In-memory fallbacks used when Redis is unavailable or errors out (TTL + bounded eviction)
@@ -61,6 +80,8 @@ _message_locks: dict[str, tuple[str, float]] = {}
 _reminder_locks: dict[str, tuple[str, float]] = {}
 _guest_langs: dict[str, tuple[str, float]] = {}
 _pending_previews: dict[str, tuple[dict, float]] = {}
+_msg_buffers: dict[str, tuple[list[str], float]] = {}
+_msg_buffer_seqs: dict[str, tuple[int, float]] = {}
 
 
 def _mask_phone(phone: str | None) -> str:
@@ -289,6 +310,65 @@ def _delete_pending_preview(phone: str) -> None:
             logger.warning("Redis pending_preview delete failed for %s: %s", _mask_phone(phone), exc)
 
 
+def _buffer_message(phone: str, text: str, ttl: int = _MSG_BUF_TTL) -> int:
+    """Append a message to the per-phone debounce buffer and return the new monotonic sequence."""
+    r = _get_redis()
+    if r:
+        try:
+            seq = r.eval(_BUFFER_PUSH_LUA, 2, f"msg_buf:{phone}", f"msg_buf_seq:{phone}", text, str(ttl))
+            return int(seq)
+        except RedisError as exc:
+            logger.warning("Redis buffer push failed for %s: %s", _mask_phone(phone), exc)
+    now = time.time()
+    with _mem_lock:
+        _prune_ttl_map(_msg_buffers, now)
+        _prune_ttl_map(_msg_buffer_seqs, now)
+        buf_entry = _msg_buffers.get(phone)
+        items = list(buf_entry[0]) if buf_entry is not None and now < buf_entry[1] else []
+        items.append(text)
+        _msg_buffers[phone] = (items, now + ttl)
+        seq_entry = _msg_buffer_seqs.get(phone)
+        prev_seq = seq_entry[0] if seq_entry is not None and now < seq_entry[1] else 0
+        seq = prev_seq + 1
+        _msg_buffer_seqs[phone] = (seq, now + ttl)
+        return seq
+
+
+def _get_buffer_seq(phone: str) -> int:
+    r = _get_redis()
+    if r:
+        try:
+            val = r.get(f"msg_buf_seq:{phone}")
+            return int(val) if val else 0
+        except (RedisError, ValueError, TypeError) as exc:
+            logger.warning("Redis buffer seq get failed for %s: %s", _mask_phone(phone), exc)
+    now = time.time()
+    with _mem_lock:
+        entry = _msg_buffer_seqs.get(phone)
+        if entry is None or now >= entry[1]:
+            return 0
+        return entry[0]
+
+
+def _pop_buffered_messages(phone: str) -> list[str]:
+    r = _get_redis()
+    if r:
+        try:
+            raw_items = r.eval(_BUFFER_POP_ALL_LUA, 1, f"msg_buf:{phone}") or []
+            return [
+                item.decode("utf-8") if isinstance(item, bytes) else str(item)
+                for item in raw_items
+            ]
+        except RedisError as exc:
+            logger.warning("Redis buffer pop failed for %s: %s", _mask_phone(phone), exc)
+    now = time.time()
+    with _mem_lock:
+        entry = _msg_buffers.pop(phone, None)
+        if entry is None or now >= entry[1]:
+            return []
+        return list(entry[0])
+
+
 def _clear_guest_state(phone: str) -> list[str]:
     cleaned: list[str] = []
     if hasattr(HISTORY, "clear") and HISTORY.clear(phone):
@@ -304,6 +384,7 @@ def _clear_guest_state(phone: str) -> list[str]:
                 cleaned.append("guest_lang")
             if r.delete(f"pending_preview:{phone}"):
                 cleaned.append("pending_preview")
+            r.delete(f"msg_buf:{phone}", f"msg_buf_seq:{phone}")
         except RedisError as exc:
             logger.warning("Redis clear_guest_state failed for %s: %s", _mask_phone(phone), exc)
     with _mem_lock:
@@ -311,6 +392,8 @@ def _clear_guest_state(phone: str) -> list[str]:
             cleaned.append("guest_lang")
         if _pending_previews.pop(phone, None) is not None and "pending_preview" not in cleaned:
             cleaned.append("pending_preview")
+        _msg_buffers.pop(phone, None)
+        _msg_buffer_seqs.pop(phone, None)
     return cleaned
 
 
@@ -427,7 +510,7 @@ def _format_preview_recap(intent: dict, quote: dict, lang: str) -> str:
     co_str = format_date_long(intent.get("checkout") or "", code)
     nights = quote.get("nights", 0)
     guests = quote.get("guests", intent.get("guests", 1))
-    name = _clean_guest_name(intent.get("user_name")) or "—"
+    name = _clean_guest_name(intent.get("user_name"))
 
     base_s = format_eur(quote.get("baseCents", 0))
     disc_c = quote.get("discountCents", 0)
@@ -445,11 +528,12 @@ def _format_preview_recap(intent: dict, quote: dict, lang: str) -> str:
     }[code]
 
     title, l_ci, t_ci, l_co, t_co, l_g, l_n, l_stay, l_disc, l_clean, l_tax, l_tot, l_dep, cta = labels
+    guest_line = f"• {l_g}: {guests} — {l_n}: {name}" if name else f"• {l_g}: {guests}"
     lines = [
         title,
         f"• {l_ci}: {ci_str} ({t_ci})",
         f"• {l_co}: {co_str} ({t_co})",
-        f"• {l_g}: {guests} — {l_n}: {name}",
+        guest_line,
         "",
         f"• {l_stay}: {base_s}",
     ]
@@ -466,6 +550,55 @@ def _format_preview_recap(intent: dict, quote: dict, lang: str) -> str:
         cta,
     ]
     return "\n".join(lines)
+
+
+def _fit_button(preferred: str, fallback: str) -> str:
+    return preferred if len(preferred) <= MAX_BUTTON_TITLE_LENGTH else fallback[:MAX_BUTTON_TITLE_LENGTH]
+
+
+def _payment_reply_buttons(lang: str, total_cents: int | None = None, deposit_cents: int | None = None) -> list[tuple[str, str]]:
+    code = normalize_lang(lang)
+    tot_s = format_eur(total_cents) if total_cents else ""
+    dep_s = format_eur(deposit_cents) if deposit_cents else ""
+    labels = {
+        "it": (f"Acconto ({dep_s})", "Acconto 30%", f"Totale ({tot_s})", "Totale 100%"),
+        "en": (f"Deposit ({dep_s})", "30% deposit", f"Full ({tot_s})", "Full amount"),
+        "es": (f"Depósito ({dep_s})", "Depósito 30%", f"Total ({tot_s})", "Total 100%"),
+        "fr": (f"Acompte ({dep_s})", "Acompte 30%", f"Total ({tot_s})", "Total 100%"),
+        "de": (f"Anzahlung ({dep_s})", "30% Anzahlung", f"Gesamt ({tot_s})", "Gesamt 100%"),
+    }[code]
+    dep_pref, dep_fb, tot_pref, tot_fb = labels
+    return [
+        ("pay_deposit", _fit_button(dep_pref, dep_fb) if dep_s else dep_fb),
+        ("pay_full", _fit_button(tot_pref, tot_fb) if tot_s else tot_fb),
+    ]
+
+
+def _checkout_cta_parts(total_cents: int, due_cents: int, pay_mode: str, lang: str) -> tuple[str, str]:
+    """Return (body_text, button_label) for the Stripe interactive CTA URL message."""
+    code = normalize_lang(lang)
+    due_s = format_eur(due_cents)
+    tot_s = format_eur(total_cents)
+    is_dep = pay_mode == "deposit"
+    if code == "en":
+        mode = f"30% deposit ({due_s} of {tot_s})" if is_dep else f"full amount ({tot_s})"
+        body = f"Your secure Stripe payment for the {mode} is ready.\n\nYour booking is confirmed immediately as soon as the payment is completed."
+        return body, _fit_button(f"Pay {due_s}", "Pay with Stripe")
+    if code == "es":
+        mode = f"depósito del 30% ({due_s} de {tot_s})" if is_dep else f"importe total ({tot_s})"
+        body = f"Tu pago seguro con Stripe por el {mode} está listo.\n\nTu reserva quedará confirmada de inmediato en cuanto se complete el pago."
+        return body, _fit_button(f"Pagar {due_s}", "Pagar con Stripe")
+    if code == "fr":
+        mode = f"l'acompte de 30% ({due_s} sur {tot_s})" if is_dep else f"le montant total ({tot_s})"
+        body = f"Votre paiement sécurisé Stripe pour {mode} est prêt.\n\nVotre réservation est confirmée immédiatement dès le paiement effectué."
+        return body, _fit_button(f"Payer {due_s}", "Payer par carte")
+    if code == "de":
+        mode = f"die 30% Anzahlung ({due_s} von {tot_s})" if is_dep else f"den Gesamtbetrag ({tot_s})"
+        body = f"Ihre sichere Stripe-Zahlung für {mode} ist bereit.\n\nIhre Buchung wird sofort nach Abschluss der Zahlung bestätigt."
+        return body, _fit_button(f"Zahlen {due_s}", "Jetzt zahlen")
+    mode = f"l'acconto del 30% ({due_s} su {tot_s})" if is_dep else f"il totale ({tot_s})"
+    body = f"Il pagamento sicuro Stripe per {mode} è pronto.\n\nLa prenotazione è confermata immediatamente appena completato il pagamento."
+    return body, _fit_button(f"Paga {due_s}", "Paga con Stripe")
 
 
 def _format_checkout_link_msg(checkout_url: str, total_cents: int, due_cents: int, pay_mode: str, lang: str) -> str:
@@ -597,6 +730,30 @@ async def _safe_send_text(phone: str, text: str) -> bool:
         return False
 
 
+async def _safe_send_reply_buttons(phone: str, body_text: str, buttons: list[tuple[str, str]]) -> bool:
+    try:
+        await WA.send_reply_buttons(phone, body_text, buttons)
+        return True
+    except Exception as exc:
+        logger.warning("Interactive reply buttons failed for %s, falling back to text: %s", _mask_phone(phone), exc)
+        return await _safe_send_text(phone, body_text)
+
+
+async def _safe_send_cta_url(
+    phone: str,
+    body_text: str,
+    button_text: str,
+    url: str,
+    fallback_text: str,
+) -> bool:
+    try:
+        await WA.send_cta_url_button(phone, body_text, button_text, url)
+        return True
+    except Exception as exc:
+        logger.warning("Interactive CTA URL failed for %s, falling back to text: %s", _mask_phone(phone), exc)
+        return await _safe_send_text(phone, fallback_text)
+
+
 async def _notify_hosts(message: str) -> int:
     template_name = (
         os.environ.get("WA_TEMPLATE_HOST_NOTIFY")
@@ -668,9 +825,17 @@ async def _handle_incoming_message(message: dict) -> None:
         logger.info("Duplicate wamid skipped for %s", _mask_phone(phone))
         return
 
+    button_id: str | None = None
     try:
         if msg_type == "text":
             user_text = message["text"]["body"]
+        elif msg_type == "interactive":
+            interactive = message.get("interactive") or {}
+            reply_obj = interactive.get("button_reply") or interactive.get("list_reply") or {}
+            button_id = (reply_obj.get("id") or "").strip() or None
+            user_text = (reply_obj.get("title") or button_id or "").strip()
+            if not user_text:
+                return
         elif msg_type == "audio":
             media_id = message["audio"]["id"]
             try:
@@ -694,13 +859,34 @@ async def _handle_incoming_message(message: dict) -> None:
         await _safe_send_text(phone, f"[SYSTEM] Stato chat resettato per il tuo numero. ({','.join(cleaned) or 'clean'})")
         return
 
+    # ponytail: inline 2.5s debounce wait fits well within Meta's 20s webhook timeout;
+    # if LLM latency ever nears that ceiling, move processing to FastAPI BackgroundTasks.
+    if DEBOUNCE_SECONDS > 0 and msg_type != "interactive":
+        seq = await asyncio.to_thread(_buffer_message, phone, user_text)
+        await asyncio.sleep(DEBOUNCE_SECONDS)
+        if await asyncio.to_thread(_get_buffer_seq, phone) != seq:
+            return
+        lock_token = await asyncio.to_thread(_acquire_message_lock, phone)
+        if not lock_token:
+            # Active worker drains any buffered messages before releasing msg_lock.
+            return
+        try:
+            while True:
+                batch = await asyncio.to_thread(_pop_buffered_messages, phone)
+                if not batch:
+                    break
+                await _process_message(phone, "\n".join(batch))
+        finally:
+            await asyncio.to_thread(_release_message_lock, phone, lock_token)
+        return
+
     lock_token = await asyncio.to_thread(_acquire_message_lock, phone)
     if not lock_token:
         logger.info("Message from %s skipped (already processing)", _mask_phone(phone))
         return
 
     try:
-        await _process_message(phone, user_text)
+        await _process_message(phone, user_text, button_id=button_id)
     finally:
         await asyncio.to_thread(_release_message_lock, phone, lock_token)
 
@@ -744,7 +930,7 @@ def _safe_int(val, default: int = 0) -> int:
         return default
 
 
-async def _process_message(phone: str, user_text: str) -> None:
+async def _process_message(phone: str, user_text: str, *, button_id: str | None = None) -> None:
     history = await asyncio.to_thread(HISTORY.get, phone)
     await asyncio.to_thread(HISTORY.add, phone, "user", user_text)
 
@@ -765,6 +951,18 @@ async def _process_message(phone: str, user_text: str) -> None:
         except BnbApiError as exc:
             logger.error("Availability fetch failed: %s", exc)
 
+        # Fast-path for interactive payment buttons: skip LLM roundtrip when pending quote is active
+        if button_id in ("pay_deposit", "pay_full") and pending_preview:
+            pay_mode = "deposit" if button_id == "pay_deposit" else "stripe"
+            effective_lang = normalize_lang(pending_preview.get("lang") or guest_lang)
+            await _handle_booking_checkout(
+                phone,
+                {**pending_preview, "intent": "booking_checkout", "pay_mode": pay_mode},
+                effective_lang,
+                free_ranges,
+            )
+            return
+
     try:
         ai_response = await asyncio.to_thread(
             get_ai_response,
@@ -783,7 +981,7 @@ async def _process_message(phone: str, user_text: str) -> None:
 
     intent, visible_response = extract_intent(ai_response)
     if not intent:
-        reply = visible_response or _format_ai_fallback(guest_lang)
+        reply = format_whatsapp_text(visible_response) or _format_ai_fallback(guest_lang)
         await asyncio.to_thread(HISTORY.add, phone, "assistant", reply)
         await _safe_send_text(phone, reply)
         return
@@ -793,7 +991,7 @@ async def _process_message(phone: str, user_text: str) -> None:
     effective_lang = normalize_lang(intent.get("lang") or guest_lang)
 
     if not CONFIG.get("modules", {}).get("booking"):
-        reply = visible_response or ai_response
+        reply = format_whatsapp_text(visible_response or ai_response)
         await asyncio.to_thread(HISTORY.add, phone, "assistant", reply)
         await _safe_send_text(phone, reply)
         return
@@ -801,19 +999,21 @@ async def _process_message(phone: str, user_text: str) -> None:
     intent_type = intent.get("intent", "")
     logger.info("Intent detected: %s", intent_type)
 
-    # Promote repeated booking_preview when guest clearly selected a payment mode for the same quote
+    # Promote repeated booking_preview when guest selected a payment mode or supplied their name after choosing pay_mode
     if intent_type == "booking_preview":
         prev = pending_preview if pending_preview is not None else await asyncio.to_thread(_get_pending_preview, phone)
         inferred = _infer_pay_mode(user_text)
+        saved_pay_mode = _normalize_pay_mode(prev.get("pay_mode")) if prev else None
+        intent_name = _clean_guest_name(intent.get("user_name"))
         intent_guests = _safe_int(intent.get("guests"), _safe_int(prev.get("guests") if prev else None, 0))
-        if (
-            prev
-            and inferred
+        same_stay = (
+            bool(prev)
             and prev.get("checkin") == intent.get("checkin")
             and prev.get("checkout") == intent.get("checkout")
             and _safe_int(prev.get("guests"), 0) == intent_guests
-        ):
-            intent = {**prev, **intent, "intent": "booking_checkout", "pay_mode": inferred}
+        )
+        if same_stay and (inferred or (saved_pay_mode and intent_name)):
+            intent = {**prev, **intent, "intent": "booking_checkout", "pay_mode": inferred or saved_pay_mode}
             intent_type = "booking_checkout"
 
     if intent_type == "booking_preview":
@@ -823,7 +1023,7 @@ async def _process_message(phone: str, user_text: str) -> None:
     elif intent_type == "host_handoff":
         await _handle_host_handoff(phone, intent, user_text, effective_lang)
     else:
-        reply = visible_response or ai_response
+        reply = format_whatsapp_text(visible_response or ai_response)
         await asyncio.to_thread(HISTORY.add, phone, "assistant", reply)
         await _safe_send_text(phone, reply)
 
@@ -837,12 +1037,8 @@ async def _handle_booking_preview(phone: str, intent: dict, lang: str, free_rang
         await _safe_send_text(phone, msg)
         return
 
-    user_name = _clean_guest_name(intent.get("user_name"))
-    if not user_name:
-        msg = _format_quote_error("errName", lang)
-        await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
-        await _safe_send_text(phone, msg)
-        return
+    prev = await asyncio.to_thread(_get_pending_preview, phone)
+    user_name = _clean_guest_name(intent.get("user_name")) or _clean_guest_name((prev or {}).get("user_name"))
 
     guests = _safe_int(intent.get("guests"), 1)
     max_guests = CONFIG.get("booking", {}).get("max_guests", 2)
@@ -873,17 +1069,22 @@ async def _handle_booking_preview(phone: str, intent: dict, lang: str, free_rang
         await _safe_send_text(phone, msg)
         return
 
+    total_cents = _safe_int(quote.get("totalCents"), 0)
+    deposit_cents = _safe_int(quote.get("depositCents"), 0)
     preview_data = {
         "checkin": checkin,
         "checkout": checkout,
         "guests": guests,
         "user_name": user_name,
         "lang": lang,
+        "total_cents": total_cents,
+        "deposit_cents": deposit_cents,
     }
     recap = _format_preview_recap(preview_data, quote, lang)
+    buttons = _payment_reply_buttons(lang, total_cents=total_cents, deposit_cents=deposit_cents)
     await asyncio.to_thread(_save_pending_preview, phone, preview_data)
     await asyncio.to_thread(HISTORY.add, phone, "assistant", recap)
-    await _safe_send_text(phone, recap)
+    await _safe_send_reply_buttons(phone, recap, buttons)
 
 
 async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ranges: list[dict]) -> None:
@@ -893,12 +1094,6 @@ async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ran
     checkout = (intent.get("checkout") or prev_dict.get("checkout") or "").strip()
     user_name = _clean_guest_name(intent.get("user_name")) or _clean_guest_name(prev_dict.get("user_name"))
     guests = _safe_int(intent.get("guests") or prev_dict.get("guests"), 1)
-
-    if not user_name:
-        msg = _format_quote_error("errName", lang)
-        await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
-        await _safe_send_text(phone, msg)
-        return
 
     preview_matches = (
         bool(prev)
@@ -915,7 +1110,15 @@ async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ran
         )
         return
 
-    pay_mode = _normalize_pay_mode(intent.get("pay_mode") or intent.get("payMode"))
+    pay_mode = _normalize_pay_mode(intent.get("pay_mode") or intent.get("payMode") or prev_dict.get("pay_mode"))
+    if not user_name:
+        if pay_mode:
+            await asyncio.to_thread(_save_pending_preview, phone, {**prev_dict, "pay_mode": pay_mode})
+        msg = _format_quote_error("errName", lang)
+        await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
+        await _safe_send_text(phone, msg)
+        return
+
     if not pay_mode:
         msg = {
             "it": "Preferisci pagare il *totale (100%)* oppure l'*acconto del 30%* con carta?",
@@ -924,8 +1127,13 @@ async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ran
             "fr": "Préférez-vous payer le *montant total (100%)* ou l'*acompte de 30%* par carte ?",
             "de": "Möchten Sie den *Gesamtbetrag (100%)* oder die *30% Anzahlung* per Karte zahlen?",
         }[lang]
+        buttons = _payment_reply_buttons(
+            lang,
+            total_cents=_safe_int(prev_dict.get("total_cents"), 0) or None,
+            deposit_cents=_safe_int(prev_dict.get("deposit_cents"), 0) or None,
+        )
         await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
-        await _safe_send_text(phone, msg)
+        await _safe_send_reply_buttons(phone, msg, buttons)
         return
 
     try:
@@ -953,15 +1161,24 @@ async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ran
         return
 
     await asyncio.to_thread(_delete_pending_preview, phone)
-    msg = _format_checkout_link_msg(
-        checkout_url=res["checkoutUrl"],
-        total_cents=int(res["totalCents"]),
-        due_cents=int(res["amountDueNowCents"]),
+    checkout_url = res["checkoutUrl"]
+    total_cents = int(res["totalCents"])
+    due_cents = int(res["amountDueNowCents"])
+    fallback_msg = _format_checkout_link_msg(
+        checkout_url=checkout_url,
+        total_cents=total_cents,
+        due_cents=due_cents,
         pay_mode=pay_mode,
         lang=lang,
     )
-    await asyncio.to_thread(HISTORY.add, phone, "assistant", msg)
-    await _safe_send_text(phone, msg)
+    cta_body, cta_label = _checkout_cta_parts(
+        total_cents=total_cents,
+        due_cents=due_cents,
+        pay_mode=pay_mode,
+        lang=lang,
+    )
+    await asyncio.to_thread(HISTORY.add, phone, "assistant", fallback_msg)
+    await _safe_send_cta_url(phone, cta_body, cta_label, checkout_url, fallback_msg)
 
 
 def _format_handoff_bookings(bookings: list[dict], lang: str, ci_time: str, co_time: str) -> str:
@@ -1083,9 +1300,14 @@ async def booking_event(request: Request):
     co_it = format_date_long(booking.get("checkOut", ""), "it")
     ci_time = CONFIG.get("booking", {}).get("checkin_time", "15:00")
     co_time = CONFIG.get("booking", {}).get("checkout_time", "10:00")
-    total_s = format_eur(int(booking.get("totalCents", 0)))
-    paid_s = format_eur(int(booking.get("amountDueNowCents", 0)))
+    total_c = int(booking.get("totalCents", 0))
+    paid_c = int(booking.get("amountDueNowCents", 0))
+    rem_c = max(0, total_c - paid_c)
+    total_s = format_eur(total_c)
+    paid_s = format_eur(paid_c)
     pay_lbl = "Acconto 30%" if booking.get("payMode") == "deposit" else "Totale 100%"
+    norm_guest_phone = normalize_phone(guest_phone) if guest_phone else ""
+    display_phone = f"+{norm_guest_phone}" if norm_guest_phone else "—"
 
     guest_notified = False
     if event == "confirmed":
@@ -1094,17 +1316,20 @@ async def booking_event(request: Request):
                 guest_phone, _format_booking_confirmed_guest(booking), booking_id
             )
 
+        pay_line = f"• Totale: {total_s} — Pagato: {paid_s} ({pay_lbl})"
+        if rem_c > 0:
+            pay_line += f" — Saldo all'arrivo: {format_eur(rem_c)}"
         host_lines = [
             f"*Nuova prenotazione confermata ({channel_label})*",
             f"• Ospite: {guest_name}",
-            f"• Telefono: {guest_phone or '—'}",
+            f"• Telefono: {display_phone}",
         ]
         if guest_email:
             host_lines.append(f"• Email: {guest_email}")
         host_lines += [
             f"• Date: {ci_it} (dalle {ci_time}) → {co_it} (entro le {co_time})",
             f"• Ospiti: {booking.get('guests', 1)}",
-            f"• Totale: {total_s} — Pagato: {paid_s} ({pay_lbl})",
+            pay_line,
             f"• ID: {booking_id}",
         ]
         hosts_notified = await _notify_hosts("\n".join(host_lines))
@@ -1116,7 +1341,7 @@ async def booking_event(request: Request):
 
         host_msg = (
             f"*Conflitto prenotazione — rimborso Stripe automatico ({channel_label})*\n"
-            f"• Ospite: {guest_name} ({guest_phone or '—'})\n"
+            f"• Ospite: {guest_name} ({display_phone})\n"
             f"• Date: {ci_it} → {co_it}\n"
             f"• Importo rimborsato: {paid_s} (totale {total_s})\n"
             f"• ID: {booking_id}"

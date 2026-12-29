@@ -4,7 +4,14 @@ import json
 import httpx
 import pytest
 
-from core.whatsapp import MAX_MEDIA_BYTES, MAX_TEXT_LENGTH, WhatsAppClient, validate_webhook_signature
+from core.whatsapp import (
+    MAX_INTERACTIVE_BODY_LENGTH,
+    MAX_MEDIA_BYTES,
+    MAX_TEXT_LENGTH,
+    WhatsAppClient,
+    format_whatsapp_text,
+    validate_webhook_signature,
+)
 
 SECRET = "test_app_secret"
 BODY = b'{"test": "data"}'
@@ -177,3 +184,131 @@ async def test_download_media_enforces_size_limit_and_succeeds_for_valid_meta_ho
     with pytest.raises(ValueError, match="max size"):
         await client.download_media("media_stream_big")
     await client.aclose()
+
+
+def test_format_whatsapp_text_normalizes_markdown():
+    raw = (
+        "### Disponibilità\n"
+        "Le date **9 gennaio** non sono libere, ma abbiamo:\n"
+        "* dal 10 gennaio in poi\n"
+        "* *check-in* alle 15:00\n"
+        "```text\nNota\n```"
+    )
+    out = format_whatsapp_text(raw)
+    assert "**" not in out
+    assert "###" not in out
+    assert "```" not in out
+    assert "*Disponibilità*" in out
+    assert "*9 gennaio*" in out
+    assert "• dal 10 gennaio in poi" in out
+    assert "• *check-in* alle 15:00" in out
+
+
+@pytest.mark.asyncio
+async def test_send_reply_buttons_posts_meta_interactive_payload_and_falls_back_on_long_body(httpx_mock):
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        json={"messages": [{"id": "btn_1"}]},
+    )
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    await client.send_reply_buttons(
+        "393331234567",
+        "Scegli come pagare:",
+        [("pay_deposit", "Acconto (€95.70)"), ("pay_full", "Totale (€319)")],
+    )
+    payload = json.loads(httpx_mock.get_request().content)
+    assert payload == {
+        "messaging_product": "whatsapp",
+        "to": "393331234567",
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": "Scegli come pagare:"},
+            "action": {
+                "buttons": [
+                    {"type": "reply", "reply": {"id": "pay_deposit", "title": "Acconto (€95.70)"}},
+                    {"type": "reply", "reply": {"id": "pay_full", "title": "Totale (€319)"}},
+                ]
+            },
+        },
+    }
+
+    # Long body (> 1024 chars) falls back cleanly to plain text
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        json={"messages": [{"id": "txt_1"}]},
+    )
+    long_body = "A" * (MAX_INTERACTIVE_BODY_LENGTH + 10)
+    await client.send_reply_buttons("393331234567", long_body, [("pay_deposit", "Acconto")])
+    reqs = httpx_mock.get_requests()
+    assert json.loads(reqs[-1].content)["type"] == "text"
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_send_cta_url_button_posts_meta_cta_payload(httpx_mock):
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        json={"messages": [{"id": "cta_1"}]},
+    )
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    await client.send_cta_url_button(
+        "393331234567",
+        "Pagamento pronto.",
+        "Paga €95.70",
+        "https://checkout.stripe.com/pay/cs_test_123",
+    )
+    payload = json.loads(httpx_mock.get_request().content)
+    assert payload == {
+        "messaging_product": "whatsapp",
+        "to": "393331234567",
+        "type": "interactive",
+        "interactive": {
+            "type": "cta_url",
+            "body": {"text": "Pagamento pronto."},
+            "action": {
+                "name": "cta_url",
+                "parameters": {
+                    "display_text": "Paga €95.70",
+                    "url": "https://checkout.stripe.com/pay/cs_test_123",
+                },
+            },
+        },
+    }
+    await client.aclose()
+
+
+def test_format_whatsapp_text_preserves_valid_whatsapp_markup_and_urls():
+    raw = "Conferma _immediata_ per *2 ospiti*: https://example.com/a_b_c?x=1"
+    assert format_whatsapp_text(raw) == raw
+
+
+@pytest.mark.asyncio
+async def test_send_cta_url_button_clamps_long_label_and_falls_back_when_body_exceeds_limit(httpx_mock):
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        json={"messages": [{"id": "cta_clamp"}]},
+    )
+    client = WhatsAppClient(phone_number_id="123", access_token="token")
+    await client.send_cta_url_button(
+        "393331234567",
+        "Pronto.",
+        "Etichetta pulsante decisamente troppo lunga per Meta",
+        "https://checkout.stripe.com/pay/cs_1",
+    )
+    payload = json.loads(httpx_mock.get_request().content)
+    assert len(payload["interactive"]["action"]["parameters"]["display_text"]) == 20
+
+    # Body > 1024 chars falls back to plain text preserving the Stripe URL
+    httpx_mock.add_response(
+        url="https://graph.facebook.com/v22.0/123/messages",
+        json={"messages": [{"id": "txt_fb"}]},
+    )
+    long_body = "B" * (MAX_INTERACTIVE_BODY_LENGTH + 5)
+    await client.send_cta_url_button("393331234567", long_body, "Paga", "https://checkout.stripe.com/pay/cs_long")
+    fb_payload = json.loads(httpx_mock.get_requests()[-1].content)
+    assert fb_payload["type"] == "text"
+    assert "https://checkout.stripe.com/pay/cs_long" in fb_payload["text"]["body"]
+    await client.aclose()
+
+

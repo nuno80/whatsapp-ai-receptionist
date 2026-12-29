@@ -57,11 +57,14 @@ def isolated_env(mocker, monkeypatch):
     mocker.patch("core.main.CONFIG", _test_config())
     mocker.patch("core.main.HISTORY", InMemoryHistory())
     mocker.patch("core.main._get_redis", return_value=None)
+    mocker.patch("core.main.DEBOUNCE_SECONDS", 0.0)
     mocker.patch("core.main._seen_wamids", {})
     mocker.patch("core.main._guest_langs", {})
     mocker.patch("core.main._pending_previews", {})
     mocker.patch("core.main._message_locks", {})
     mocker.patch("core.main._reminder_locks", {})
+    mocker.patch("core.main._msg_buffers", {})
+    mocker.patch("core.main._msg_buffer_seqs", {})
     mocker.patch("core.main.VERIFY_TOKEN", "mytoken")
     mocker.patch("core.main.validate_webhook_signature", return_value=True)
     bnb_api = mocker.MagicMock()
@@ -73,6 +76,8 @@ def isolated_env(mocker, monkeypatch):
     bnb_api.mark_reminder_sent = mocker.AsyncMock(return_value={"ok": True})
     mocker.patch("core.main._get_bnb_api", return_value=bnb_api)
     wa_send = mocker.patch("core.main.WA.send_text", new_callable=mocker.AsyncMock)
+    wa_send.reply_buttons = mocker.patch("core.main.WA.send_reply_buttons", new_callable=mocker.AsyncMock)
+    wa_send.cta_url = mocker.patch("core.main.WA.send_cta_url_button", new_callable=mocker.AsyncMock)
     return bnb_api, wa_send
 
 
@@ -163,8 +168,9 @@ def test_booking_preview_quotes_from_bnb_roma_with_full_breakdown(mocker, isolat
     assert resp.status_code == 200
 
     bnb_api.get_quote.assert_awaited_once_with("2026-07-10", "2026-07-17", 2)
-    wa_send.assert_awaited_once()
-    recap = wa_send.call_args.args[1]
+    wa_send.reply_buttons.assert_awaited_once()
+    recap = wa_send.reply_buttons.call_args.args[1]
+    buttons = wa_send.reply_buttons.call_args.args[2]
     assert "10 luglio 2026" in recap
     assert "17 luglio 2026" in recap
     assert "15:00" in recap and "10:00" in recap
@@ -174,6 +180,8 @@ def test_booking_preview_quotes_from_bnb_roma_with_full_breakdown(mocker, isolat
     assert "€865" in recap
     assert "€259.50" in recap
     assert "30%" in recap
+    assert [b[0] for b in buttons] == ["pay_deposit", "pay_full"]
+    assert all(len(b[1]) <= 20 for b in buttons)
 
 
 def test_booking_preview_conflict_shows_alternatives(mocker, isolated_env):
@@ -230,10 +238,12 @@ def test_booking_checkout_sends_stripe_link_directly_in_whatsapp(mocker, isolate
         locale="it",
         email=None,
     )
-    sent = wa_send.call_args.args[1]
-    assert "https://checkout.stripe.com/pay/cs_test_123" in sent
-    assert "€126.30" in sent
-    assert "confermata immediatamente" in sent
+    wa_send.cta_url.assert_awaited_once()
+    _, body_text, button_label, checkout_url = wa_send.cta_url.call_args.args
+    assert checkout_url == "https://checkout.stripe.com/pay/cs_test_123"
+    assert "€126.30" in body_text
+    assert "confermata immediatamente" in body_text
+    assert "€126.30" in button_label and len(button_label) <= 20
 
 
 def test_repeated_preview_with_payment_choice_promotes_to_checkout(mocker, isolated_env):
@@ -259,7 +269,7 @@ def test_repeated_preview_with_payment_choice_promotes_to_checkout(mocker, isola
     assert _post_message_from("393331234567", "Pago il totale 100%").status_code == 200
     bnb_api.create_booking.assert_awaited_once()
     assert bnb_api.create_booking.call_args.kwargs["pay_mode"] == "stripe"
-    assert "https://checkout.stripe.com/pay/cs_full" in wa_send.call_args.args[1]
+    assert wa_send.cta_url.call_args.args[3] == "https://checkout.stripe.com/pay/cs_full"
 
 
 def test_host_handoff_cancellation_looks_up_booking_and_notifies_hosts(mocker, isolated_env):
@@ -349,7 +359,9 @@ def test_booking_event_confirmed_whatsapp_notifies_guest_and_hosts(mocker, isola
     host_msg = wa_send.call_args_list[1].args[1]
     assert "WhatsApp" in host_msg
     assert "John Smith" in host_msg
+    assert "+447700900123" in host_msg
     assert "Acconto 30%" in host_msg
+    assert "Saldo all'arrivo: €280" in host_msg
 
 
 def test_booking_event_confirmed_web_notifies_only_hosts(mocker, isolated_env):
@@ -812,7 +824,7 @@ def test_preview_does_not_inject_system_note_into_history_and_format_recap_is_ke
     assert "*Riepilogo soggiorno*" in recap
 
 
-def test_preview_and_checkout_ask_name_instead_of_ospite_and_requote_on_mismatch(mocker, isolated_env):
+def test_preview_allows_missing_name_and_checkout_asks_name_and_requotes_on_mismatch(mocker, isolated_env):
     from core.main import _save_pending_preview
 
     bnb_api, wa_send = isolated_env
@@ -821,17 +833,21 @@ def test_preview_and_checkout_ask_name_instead_of_ospite_and_requote_on_mismatch
         "cleaningCents": 2500, "taxCents": 3600, "totalCents": 42100, "depositCents": 12630,
     }
 
-    # Missing user_name in booking_preview -> asks for full name instead of falling back to "Ospite"
+    # Missing user_name in booking_preview -> sends quote immediately without blocking for name
     mocker.patch("core.main.get_ai_response", return_value=(
         'Ok. {"intent": "booking_preview", "checkin": "2026-06-10", '
         '"checkout": "2026-06-13", "guests": 2, "lang": "it"}'
     ))
     assert _post_message_from("393331234567", "Vorrei dal 10 al 13 giugno").status_code == 200
-    assert "nome e cognome" in wa_send.call_args.args[1].lower()
-    bnb_api.get_quote.assert_not_awaited()
+    bnb_api.get_quote.assert_awaited_once_with("2026-06-10", "2026-06-13", 2)
+    recap = wa_send.reply_buttons.call_args.args[1]
+    assert "€421" in recap
+    assert "Intestatario" not in recap
 
     # Checkout params differ from saved preview -> re-quotes and sends preview without creating booking
     wa_send.reset_mock()
+    wa_send.reply_buttons.reset_mock()
+    bnb_api.get_quote.reset_mock()
     _save_pending_preview("393331234567", {
         "checkin": "2026-06-10", "checkout": "2026-06-12", "guests": 2, "user_name": "Mario Rossi", "lang": "it"
     })
@@ -842,7 +858,7 @@ def test_preview_and_checkout_ask_name_instead_of_ospite_and_requote_on_mismatch
     assert _post_message_from("393331234567", "Facciamo fino al 13 con acconto 30%").status_code == 200
     bnb_api.create_booking.assert_not_awaited()
     bnb_api.get_quote.assert_awaited_once_with("2026-06-10", "2026-06-13", 2)
-    assert "13 giugno 2026" in wa_send.call_args.args[1]
+    assert "13 giugno 2026" in wa_send.reply_buttons.call_args.args[1]
 
 
 def test_host_handoff_multiple_bookings_lists_all_to_guest(mocker, isolated_env):
@@ -920,4 +936,260 @@ def test_checkout_reuses_preview_name_when_llm_emits_placeholder(mocker, isolate
     assert resp.status_code == 200
     bnb_api.create_booking.assert_awaited_once()
     assert bnb_api.create_booking.call_args.kwargs["name"] == "Mario Rossi"
+
+
+def _post_button_reply(phone: str, button_id: str, title: str):
+    payload = {
+        "entry": [{"changes": [{"value": {"messages": [
+            {
+                "from": phone,
+                "type": "interactive",
+                "interactive": {
+                    "type": "button_reply",
+                    "button_reply": {"id": button_id, "title": title},
+                },
+            }
+        ]}}]}]
+    }
+    return _post_raw_webhook(payload)
+
+
+def test_quote_without_name_then_button_tap_then_name_creates_checkout(mocker, isolated_env):
+    from core.main import _get_pending_preview
+
+    bnb_api, wa_send = isolated_env
+    bnb_api.get_quote.return_value = {
+        "ok": True, "nights": 2, "guests": 2, "baseCents": 27000, "discountCents": 0,
+        "cleaningCents": 2500, "taxCents": 2400, "totalCents": 31900, "depositCents": 9570,
+    }
+    bnb_api.create_booking.return_value = {
+        "ok": True, "bookingId": "b-maria", "checkoutUrl": "https://checkout.stripe.com/pay/cs_maria",
+        "totalCents": 31900, "amountDueNowCents": 9570,
+    }
+
+    # Step 1: Guest asks cost without giving name -> immediate quote with reply buttons
+    mock_ai = mocker.patch("core.main.get_ai_response", return_value=(
+        'Calcolo subito. {"intent": "booking_preview", "checkin": "2027-01-10", '
+        '"checkout": "2027-01-12", "guests": 2, "lang": "it"}'
+    ))
+    assert _post_message_from("393392937505", "Il costo dal 10 al 12 gennaio per 2?").status_code == 200
+    wa_send.reply_buttons.assert_awaited_once()
+    assert "€319" in wa_send.reply_buttons.call_args.args[1]
+
+    # Step 2: Guest taps "Acconto" button -> skips LLM, saves pay_mode, asks for full name
+    mock_ai.reset_mock()
+    assert _post_button_reply("393392937505", "pay_deposit", "Acconto (€95.70)").status_code == 200
+    mock_ai.assert_not_called()
+    assert _get_pending_preview("393392937505")["pay_mode"] == "deposit"
+    assert "nome e cognome" in wa_send.call_args.args[1].lower()
+    bnb_api.create_booking.assert_not_awaited()
+
+    # Step 3: Guest replies with full name (even if LLM emits booking_preview again, server promotes to checkout)
+    mock_ai.return_value = (
+        'Perfetto! {"intent": "booking_preview", "checkin": "2027-01-10", '
+        '"checkout": "2027-01-12", "guests": 2, "user_name": "Maria Coppeta", "lang": "it"}'
+    )
+    assert _post_message_from("393392937505", "Maria Coppeta").status_code == 200
+    bnb_api.create_booking.assert_awaited_once_with(
+        checkin="2027-01-10",
+        checkout="2027-01-12",
+        guests=2,
+        name="Maria Coppeta",
+        guest_phone="393392937505",
+        pay_mode="deposit",
+        locale="it",
+        email=None,
+    )
+    wa_send.cta_url.assert_awaited_once()
+    assert wa_send.cta_url.call_args.args[3] == "https://checkout.stripe.com/pay/cs_maria"
+
+
+def test_interactive_button_fast_path_skips_llm_when_name_known(mocker, isolated_env):
+    from core.main import _save_pending_preview
+
+    bnb_api, wa_send = isolated_env
+    _save_pending_preview("393331234567", {
+        "checkin": "2027-01-10", "checkout": "2027-01-12", "guests": 2,
+        "user_name": "Maria Coppeta", "lang": "it",
+    })
+    bnb_api.create_booking.return_value = {
+        "ok": True, "bookingId": "b-fast", "checkoutUrl": "https://checkout.stripe.com/pay/cs_fast",
+        "totalCents": 31900, "amountDueNowCents": 31900,
+    }
+    mock_ai = mocker.patch("core.main.get_ai_response")
+
+    assert _post_button_reply("393331234567", "pay_full", "Totale (€319)").status_code == 200
+    mock_ai.assert_not_called()
+    bnb_api.create_booking.assert_awaited_once()
+    assert bnb_api.create_booking.call_args.kwargs["pay_mode"] == "stripe"
+    assert wa_send.cta_url.call_args.args[3] == "https://checkout.stripe.com/pay/cs_fast"
+
+
+def test_interactive_send_failure_falls_back_to_plain_text(mocker, isolated_env):
+    from core.main import _save_pending_preview
+
+    bnb_api, wa_send = isolated_env
+    wa_send.reply_buttons.side_effect = RuntimeError("interactive rejected")
+    wa_send.cta_url.side_effect = RuntimeError("cta rejected")
+    bnb_api.get_quote.return_value = {
+        "ok": True, "nights": 2, "guests": 2, "baseCents": 27000, "discountCents": 0,
+        "cleaningCents": 2500, "taxCents": 2400, "totalCents": 31900, "depositCents": 9570,
+    }
+    bnb_api.create_booking.return_value = {
+        "ok": True, "bookingId": "b-fb", "checkoutUrl": "https://checkout.stripe.com/pay/cs_fb",
+        "totalCents": 31900, "amountDueNowCents": 9570,
+    }
+    mocker.patch("core.main.get_ai_response", return_value=(
+        'Ok. {"intent": "booking_preview", "checkin": "2027-01-10", '
+        '"checkout": "2027-01-12", "guests": 2, "user_name": "Maria Coppeta", "lang": "it"}'
+    ))
+    assert _post_message_from("393331234567", "Preventivo").status_code == 200
+    assert "€319" in wa_send.call_args.args[1]
+
+    wa_send.reset_mock()
+    _save_pending_preview("393331234567", {
+        "checkin": "2027-01-10", "checkout": "2027-01-12", "guests": 2,
+        "user_name": "Maria Coppeta", "lang": "it",
+    })
+    assert _post_button_reply("393331234567", "pay_deposit", "Acconto").status_code == 200
+    assert "https://checkout.stripe.com/pay/cs_fb" in wa_send.call_args.args[1]
+
+
+def test_plain_ai_reply_sanitizes_markdown_for_whatsapp(mocker, isolated_env):
+    _, wa_send = isolated_env
+    mocker.patch(
+        "core.main.get_ai_response",
+        return_value="Le date **9 gennaio** sono occupate:\n* dal 10 gennaio in poi",
+    )
+    assert _post_message_from("393331234567", "Ciao").status_code == 200
+    sent = wa_send.call_args.args[1]
+    assert "**" not in sent
+    assert "*9 gennaio*" in sent
+    assert "• dal 10 gennaio in poi" in sent
+
+
+@pytest.mark.asyncio
+async def test_message_debounce_batches_rapid_burst_into_single_llm_turn(mocker, isolated_env):
+    import asyncio
+    from core import main as main_mod
+
+    _, wa_send = isolated_env
+    mocker.patch("core.main.DEBOUNCE_SECONDS", 0.05)
+    mock_ai = mocker.patch("core.main.get_ai_response", return_value="Perfetto, per che data di check-in?")
+
+    msgs = [
+        {"id": "wamid.b1", "from": "393331234567", "type": "text", "text": {"body": "Ciao"}},
+        {"id": "wamid.b2", "from": "393331234567", "type": "text", "text": {"body": "Prenota camera"}},
+        {"id": "wamid.b3", "from": "393331234567", "type": "text", "text": {"body": "2 notti"}},
+    ]
+
+    async def send_delayed(msg, delay):
+        await asyncio.sleep(delay)
+        await main_mod._handle_incoming_message(msg)
+
+    await asyncio.gather(
+        send_delayed(msgs[0], 0.0),
+        send_delayed(msgs[1], 0.015),
+        send_delayed(msgs[2], 0.03),
+    )
+
+    assert mock_ai.call_count == 1
+    assert mock_ai.call_args.kwargs["user_message"] == "Ciao\nPrenota camera\n2 notti"
+    wa_send.assert_awaited_once_with("393331234567", "Perfetto, per che data di check-in?")
+
+
+@pytest.mark.asyncio
+async def test_debounce_drains_message_arriving_while_lock_is_held(mocker, isolated_env):
+    import asyncio
+    from core import main as main_mod
+
+    _, wa_send = isolated_env
+    mocker.patch("core.main.DEBOUNCE_SECONDS", 0.03)
+    in_first_call = asyncio.Event()
+    release_first_call = asyncio.Event()
+    received_inputs: list[str] = []
+
+    async def slow_process(phone: str, text: str, *, button_id=None):
+        received_inputs.append(text)
+        if len(received_inputs) == 1:
+            in_first_call.set()
+            await release_first_call.wait()
+
+    mocker.patch("core.main._process_message", side_effect=slow_process)
+
+    first = asyncio.create_task(main_mod._handle_incoming_message(
+        {"id": "wamid.l1", "from": "393331234567", "type": "text", "text": {"body": "Primo"}}
+    ))
+    await in_first_call.wait()
+
+    # Second message arrives and finishes debounce while first still holds msg_lock
+    second = asyncio.create_task(main_mod._handle_incoming_message(
+        {"id": "wamid.l2", "from": "393331234567", "type": "text", "text": {"body": "Secondo durante lock"}}
+    ))
+    await second  # returns without dropping the buffered message
+
+    release_first_call.set()
+    await first
+
+    assert received_inputs == ["Primo", "Secondo durante lock"]
+    wa_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_debounce_falls_back_to_memory_when_redis_errors(mocker, isolated_env):
+    from redis.exceptions import RedisError
+    from core import main as main_mod
+
+    _, wa_send = isolated_env
+    mocker.patch("core.main.DEBOUNCE_SECONDS", 0.01)
+    broken_redis = mocker.MagicMock()
+    broken_redis.set.side_effect = RedisError("down")
+    broken_redis.get.side_effect = RedisError("down")
+    broken_redis.eval.side_effect = RedisError("down")
+    mocker.patch("core.main._get_redis", return_value=broken_redis)
+    mocker.patch("core.main.get_ai_response", return_value="Ricevuto!")
+
+    await main_mod._handle_incoming_message(
+        {"id": "wamid.rf1", "from": "393331234567", "type": "text", "text": {"body": "Ciao con Redis giù"}}
+    )
+    wa_send.assert_awaited_once_with("393331234567", "Ricevuto!")
+
+
+def test_interactive_webhook_handles_expired_preview_and_malformed_payload(mocker, isolated_env):
+    _, wa_send = isolated_env
+    mock_ai = mocker.patch("core.main.get_ai_response", return_value="Indicami di nuovo le date desiderate.")
+
+    # Tap button when no pending_preview exists -> gracefully falls through to LLM instead of crashing
+    resp_expired = _post_button_reply("393331234567", "pay_deposit", "Acconto (€95.70)")
+    assert resp_expired.status_code == 200
+    assert mock_ai.call_count == 1
+    assert wa_send.call_args.args[1] == "Indicami di nuovo le date desiderate."
+
+    # Malformed empty interactive payload -> 200 OK, ignored silently
+    mock_ai.reset_mock()
+    wa_send.reset_mock()
+    malformed = {
+        "entry": [{"changes": [{"value": {"messages": [
+            {"from": "393331234567", "type": "interactive", "interactive": {}}
+        ]}}]}]
+    }
+    assert _post_raw_webhook(malformed).status_code == 200
+    mock_ai.assert_not_called()
+    wa_send.assert_not_awaited()
+
+
+def test_payment_and_cta_button_labels_respect_meta_20_char_limit_across_languages():
+    from core.main import _checkout_cta_parts, _payment_reply_buttons
+
+    for lang in ("it", "en", "es", "fr", "de"):
+        for total_c, dep_c in [(31900, 9570), (1234567, 370370)]:
+            buttons = _payment_reply_buttons(lang, total_cents=total_c, deposit_cents=dep_c)
+            assert [b[0] for b in buttons] == ["pay_deposit", "pay_full"]
+            assert all(1 <= len(b[1]) <= 20 for b in buttons)
+            for mode in ("deposit", "stripe"):
+                body, label = _checkout_cta_parts(total_c, dep_c if mode == "deposit" else total_c, mode, lang)
+                assert body
+                assert 1 <= len(label) <= 20
+
+
 

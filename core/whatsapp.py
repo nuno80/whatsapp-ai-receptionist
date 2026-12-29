@@ -13,10 +13,27 @@ logger = logging.getLogger(__name__)
 WA_API_VERSION = "v22.0"
 WA_API_BASE = f"https://graph.facebook.com/{WA_API_VERSION}"
 MAX_TEXT_LENGTH = 4096
+MAX_INTERACTIVE_BODY_LENGTH = 1024
+MAX_BUTTON_TITLE_LENGTH = 20
 MAX_MEDIA_BYTES = 16 * 1024 * 1024
 
 _MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ALLOWED_MEDIA_HOSTS = ("fbsbx.com", "facebook.com", "whatsapp.net")
+_MD_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$", re.MULTILINE)
+_MD_BOLD_RE = re.compile(r"\*\*([^*\n]+?)\*\*")
+_MD_BULLET_RE = re.compile(r"^[ \t]*\*[ \t]+", re.MULTILINE)
+_MD_FENCE_RE = re.compile(r"^[ \t]*```[a-zA-Z0-9_-]*[ \t]*$", re.MULTILINE)
+
+
+def format_whatsapp_text(text: str) -> str:
+    """Normalize common Markdown syntax (**bold**, # headings, * bullets) into WhatsApp formatting."""
+    if not text:
+        return text
+    out = _MD_FENCE_RE.sub("", text)
+    out = _MD_HEADING_RE.sub(r"*\1*", out)
+    out = _MD_BOLD_RE.sub(r"*\1*", out)
+    out = _MD_BULLET_RE.sub("• ", out)
+    return out.strip()
 
 
 def validate_webhook_signature(body: bytes, signature: str, app_secret: str) -> bool:
@@ -83,6 +100,57 @@ class WhatsAppClient:
                 "type": "text",
                 "text": {"body": chunk},
             })
+
+    async def send_reply_buttons(self, to: str, body_text: str, buttons: list[tuple[str, str]]) -> None:
+        """Send an interactive message with up to 3 quick-reply buttons (falls back to text if >1024 chars)."""
+        if not buttons or len(body_text) > MAX_INTERACTIVE_BODY_LENGTH:
+            await self.send_text(to, body_text)
+            return
+        to = normalize_phone(to)
+        await self._post_message({
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": body_text},
+                "action": {
+                    "buttons": [
+                        {
+                            "type": "reply",
+                            "reply": {
+                                "id": str(btn_id)[:256],
+                                "title": str(title).strip()[:MAX_BUTTON_TITLE_LENGTH],
+                            },
+                        }
+                        for btn_id, title in buttons[:3]
+                    ]
+                },
+            },
+        })
+
+    async def send_cta_url_button(self, to: str, body_text: str, button_text: str, url: str) -> None:
+        """Send an interactive CTA URL button (falls back to plain text if body exceeds 1024 chars)."""
+        if not url or len(body_text) > MAX_INTERACTIVE_BODY_LENGTH:
+            await self.send_text(to, f"{body_text}\n{url}".strip())
+            return
+        to = normalize_phone(to)
+        await self._post_message({
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "interactive",
+            "interactive": {
+                "type": "cta_url",
+                "body": {"text": body_text},
+                "action": {
+                    "name": "cta_url",
+                    "parameters": {
+                        "display_text": str(button_text).strip()[:MAX_BUTTON_TITLE_LENGTH],
+                        "url": url,
+                    },
+                },
+            },
+        })
 
     async def send_template(
         self,

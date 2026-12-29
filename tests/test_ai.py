@@ -115,3 +115,33 @@ def test_merge_consecutive_user_messages_for_anthropic(mocker):
     assert sent_messages == [
         {"role": "user", "content": "Primo messaggio\nSecondo messaggio\nTerzo messaggio"}
     ]
+
+
+def test_get_ai_response_switches_intro_prompt_after_first_turn(mocker):
+    from core import ai as ai_mod
+
+    fake_client = mocker.MagicMock()
+    fake_client.messages.create.return_value = mocker.MagicMock(
+        content=[mocker.MagicMock(text="Ciao!")]
+    )
+    mocker.patch.object(ai_mod, "_PROVIDER", "anthropic")
+    mocker.patch.object(ai_mod, "get_client", return_value=fake_client)
+    cfg = {
+        "client": {"name": "B&B Roma"},
+        "modules": {"booking": False},
+        "bot_persona": {"name": "Giulia", "declares_as_ai": True},
+    }
+
+    ai_mod.get_ai_response("Ciao", [], cfg, "")
+    first_system = fake_client.messages.create.call_args.kwargs["system"]
+    assert "first reply ONLY" in first_system
+
+    ai_mod.get_ai_response(
+        "Quanto costa?",
+        [{"role": "user", "content": "Ciao"}, {"role": "assistant", "content": "Ciao! Sono Giulia."}],
+        cfg,
+        "",
+    )
+    later_system = fake_client.messages.create.call_args.kwargs["system"]
+    assert "DO NOT repeat your greeting" in later_system
+
