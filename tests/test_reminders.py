@@ -160,3 +160,34 @@ async def test_send_reminders_does_not_mark_sent_on_meta_http_error(httpx_mock, 
 
     assert sent == 0
     bnb_api.mark_reminder_sent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_reminders_sanitizes_guest_name_for_meta_template(monkeypatch):
+    monkeypatch.setenv("WA_TEMPLATE_REMINDER", "bnb_checkin_reminder")
+    config = {"booking": {"checkin_time": "15:00", "checkout_time": "10:00"}, "reminders": {"hours_before": 48}}
+    bnb_api = MagicMock()
+    bnb_api.get_due_reminders = AsyncMock(return_value=[
+        {
+            "id": "66666666-6666-6666-6666-666666666666",
+            "locale": "it",
+            "checkIn": "2026-06-10",
+            "checkOut": "2026-06-13",
+            "guestName": "Mario\n  Rossi\t\tBianchi",
+            "guestPhone": "393331234567",
+        }
+    ])
+    bnb_api.mark_reminder_sent = AsyncMock(return_value={"ok": True})
+    wa = MagicMock()
+    wa.send_template = AsyncMock()
+
+    sent = await send_reminders(config, bnb_api, wa)
+
+    assert sent == 1
+    wa.send_template.assert_awaited_once_with(
+        "393331234567",
+        "bnb_checkin_reminder",
+        language_code="it",
+        body_params=["Mario Rossi Bianchi", "10 giugno 2026", "15:00", "10:00"],
+    )
+

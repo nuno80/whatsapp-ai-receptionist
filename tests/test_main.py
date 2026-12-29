@@ -883,3 +883,41 @@ def test_audio_log_redacts_transcript_and_masks_phone(mocker, isolated_env, capl
     assert "Secret private audio transcript" not in caplog.text
     assert "393331234567" not in caplog.text
     assert "***4567" in caplog.text
+
+
+def test_format_quote_error_handles_err_range_and_err_max():
+    from core.main import _format_quote_error
+
+    for lang in ("it", "en", "es", "fr", "de"):
+        msg_range = _format_quote_error("errRange", lang)
+        msg_max = _format_quote_error("errMax", lang)
+        msg_server = _format_quote_error("errServer", lang)
+        assert msg_range != msg_server
+        assert msg_max != msg_server
+        assert "365" in msg_max
+
+
+def test_checkout_reuses_preview_name_when_llm_emits_placeholder(mocker, isolated_env):
+    from core.main import _save_pending_preview
+
+    bnb_api, _ = isolated_env
+    bnb_api.create_booking.return_value = {
+        "ok": True,
+        "bookingId": "b-99",
+        "checkoutUrl": "https://checkout.stripe.com/pay/cs_99",
+        "totalCents": 28900,
+        "amountDueNowCents": 8670,
+    }
+    _save_pending_preview("393331234567", {
+        "checkin": "2026-06-10", "checkout": "2026-06-12", "guests": 2, "user_name": "Mario Rossi", "lang": "it"
+    })
+    mocker.patch("core.main.get_ai_response", return_value=(
+        'Procedo. {"intent": "booking_checkout", "checkin": "2026-06-10", '
+        '"checkout": "2026-06-12", "guests": 2, "user_name": "Ospite", "pay_mode": "deposit", "lang": "it"}'
+    ))
+
+    resp = _post_message_from("393331234567", "Pago acconto 30%")
+    assert resp.status_code == 200
+    bnb_api.create_booking.assert_awaited_once()
+    assert bnb_api.create_booking.call_args.kwargs["name"] == "Mario Rossi"
+
