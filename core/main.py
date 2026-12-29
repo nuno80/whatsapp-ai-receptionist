@@ -4,6 +4,7 @@ import json as json_lib
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -54,6 +55,7 @@ _RELEASE_LOCK_LUA = (
 )
 
 # In-memory fallbacks used when Redis is unavailable or errors out (TTL + bounded eviction)
+_mem_lock = threading.Lock()
 _seen_wamids: dict[str, float] = {}
 _message_locks: dict[str, tuple[str, float]] = {}
 _reminder_locks: dict[str, tuple[str, float]] = {}
@@ -125,15 +127,16 @@ def _claim_wamid(wamid: str, ttl: int = _WAMID_TTL) -> bool:
         except RedisError as exc:
             logger.warning("Redis wamid dedupe failed: %s", exc)
     now = time.time()
-    exp = _seen_wamids.get(wamid)
-    if exp is not None and now < exp:
-        return False
-    _prune_ttl_map(_seen_wamids, now)
-    _seen_wamids[wamid] = now + ttl
+    with _mem_lock:
+        exp = _seen_wamids.get(wamid)
+        if exp is not None and now < exp:
+            return False
+        _prune_ttl_map(_seen_wamids, now)
+        _seen_wamids[wamid] = now + ttl
     return True
 
 
-def _acquire_message_lock(phone: str, ttl: int = 15) -> str | None:
+def _acquire_message_lock(phone: str, ttl: int = 35) -> str | None:
     token = uuid.uuid4().hex
     r = _get_redis()
     if r:
@@ -142,20 +145,22 @@ def _acquire_message_lock(phone: str, ttl: int = 15) -> str | None:
         except RedisError as exc:
             logger.warning("Redis message lock acquire failed for %s: %s", _mask_phone(phone), exc)
     now = time.time()
-    existing = _message_locks.get(phone)
-    if existing is not None and now < _entry_expiry(existing):
-        return None
-    _prune_ttl_map(_message_locks, now)
-    _message_locks[phone] = (token, now + ttl)
+    with _mem_lock:
+        existing = _message_locks.get(phone)
+        if existing is not None and now < _entry_expiry(existing):
+            return None
+        _prune_ttl_map(_message_locks, now)
+        _message_locks[phone] = (token, now + ttl)
     return token
 
 
 def _release_message_lock(phone: str, token: str | None) -> None:
     if not token:
         return
-    existing = _message_locks.get(phone)
-    if isinstance(existing, tuple) and existing[0] == token:
-        _message_locks.pop(phone, None)
+    with _mem_lock:
+        existing = _message_locks.get(phone)
+        if isinstance(existing, tuple) and existing[0] == token:
+            _message_locks.pop(phone, None)
     r = _get_redis()
     if r:
         try:
@@ -173,19 +178,21 @@ def _acquire_reminder_lock(ttl: int = 300) -> str | None:
         except RedisError as exc:
             logger.warning("Redis reminder lock acquire failed: %s", exc)
     now = time.time()
-    existing = _reminder_locks.get("reminders")
-    if existing is not None and now < _entry_expiry(existing):
-        return None
-    _reminder_locks["reminders"] = (token, now + ttl)
+    with _mem_lock:
+        existing = _reminder_locks.get("reminders")
+        if existing is not None and now < _entry_expiry(existing):
+            return None
+        _reminder_locks["reminders"] = (token, now + ttl)
     return token
 
 
 def _release_reminder_lock(token: str | None) -> None:
     if not token:
         return
-    existing = _reminder_locks.get("reminders")
-    if isinstance(existing, tuple) and existing[0] == token:
-        _reminder_locks.pop("reminders", None)
+    with _mem_lock:
+        existing = _reminder_locks.get("reminders")
+        if isinstance(existing, tuple) and existing[0] == token:
+            _reminder_locks.pop("reminders", None)
     r = _get_redis()
     if r:
         try:
@@ -202,16 +209,17 @@ def _get_guest_lang(phone: str) -> str | None:
             return lang if lang in SUPPORTED_LANGS else None
         except RedisError as exc:
             logger.warning("Redis guest_lang get failed for %s: %s", _mask_phone(phone), exc)
-    entry = _guest_langs.get(phone)
-    if entry is None:
-        return None
-    if isinstance(entry, tuple):
-        lang, exp = entry
-        if time.time() >= exp:
-            _guest_langs.pop(phone, None)
+    with _mem_lock:
+        entry = _guest_langs.get(phone)
+        if entry is None:
             return None
-        return lang
-    return entry
+        if isinstance(entry, tuple):
+            lang, exp = entry
+            if time.time() >= exp:
+                _guest_langs.pop(phone, None)
+                return None
+            return lang
+        return entry
 
 
 def _set_guest_lang(phone: str, lang: str, ttl: int = _GUEST_LANG_TTL) -> None:
@@ -226,8 +234,9 @@ def _set_guest_lang(phone: str, lang: str, ttl: int = _GUEST_LANG_TTL) -> None:
         except RedisError as exc:
             logger.warning("Redis guest_lang set failed for %s: %s", _mask_phone(phone), exc)
     now = time.time()
-    _prune_ttl_map(_guest_langs, now)
-    _guest_langs[phone] = (code, now + ttl)
+    with _mem_lock:
+        _prune_ttl_map(_guest_langs, now)
+        _guest_langs[phone] = (code, now + ttl)
 
 
 def _save_pending_preview(phone: str, preview: dict, ttl: int = 900) -> None:
@@ -239,8 +248,9 @@ def _save_pending_preview(phone: str, preview: dict, ttl: int = 900) -> None:
         except RedisError as exc:
             logger.warning("Redis pending_preview set failed for %s: %s", _mask_phone(phone), exc)
     now = time.time()
-    _prune_ttl_map(_pending_previews, now)
-    _pending_previews[phone] = (preview, now + ttl)
+    with _mem_lock:
+        _prune_ttl_map(_pending_previews, now)
+        _pending_previews[phone] = (preview, now + ttl)
 
 
 def _get_pending_preview(phone: str) -> dict | None:
@@ -255,20 +265,22 @@ def _get_pending_preview(phone: str) -> dict | None:
             logger.warning("Redis pending_preview get failed for %s: %s", _mask_phone(phone), exc)
         except (ValueError, TypeError):
             return None
-    entry = _pending_previews.get(phone)
-    if entry is None:
-        return None
-    if isinstance(entry, tuple):
-        preview, exp = entry
-        if time.time() >= exp:
-            _pending_previews.pop(phone, None)
+    with _mem_lock:
+        entry = _pending_previews.get(phone)
+        if entry is None:
             return None
-        return preview
-    return entry
+        if isinstance(entry, tuple):
+            preview, exp = entry
+            if time.time() >= exp:
+                _pending_previews.pop(phone, None)
+                return None
+            return preview
+        return entry
 
 
 def _delete_pending_preview(phone: str) -> None:
-    _pending_previews.pop(phone, None)
+    with _mem_lock:
+        _pending_previews.pop(phone, None)
     r = _get_redis()
     if r:
         try:
@@ -294,10 +306,11 @@ def _clear_guest_state(phone: str) -> list[str]:
                 cleaned.append("pending_preview")
         except RedisError as exc:
             logger.warning("Redis clear_guest_state failed for %s: %s", _mask_phone(phone), exc)
-    if _guest_langs.pop(phone, None) is not None and "guest_lang" not in cleaned:
-        cleaned.append("guest_lang")
-    if _pending_previews.pop(phone, None) is not None and "pending_preview" not in cleaned:
-        cleaned.append("pending_preview")
+    with _mem_lock:
+        if _guest_langs.pop(phone, None) is not None and "guest_lang" not in cleaned:
+            cleaned.append("guest_lang")
+        if _pending_previews.pop(phone, None) is not None and "pending_preview" not in cleaned:
+            cleaned.append("pending_preview")
     return cleaned
 
 
@@ -372,6 +385,22 @@ def _format_quote_error(error_key: str, lang: str, min_nights: int | None = None
             }[code]
             return base + prefix + "; ".join(alts) + "."
         return base
+    if error_key == "errRange":
+        return {
+            "it": "La data di check-out deve essere successiva al check-in. Puoi verificare le date?",
+            "en": "The check-out date must be after the check-in date. Could you double-check the dates?",
+            "es": "La fecha de check-out debe ser posterior al check-in. ¿Puedes comprobar las fechas?",
+            "fr": "La date de check-out doit être postérieure au check-in. Pouvez-vous vérifier les dates ?",
+            "de": "Das Check-out-Datum muss nach dem Check-in-Datum liegen. Können Sie die Daten prüfen?",
+        }[code]
+    if error_key == "errMax":
+        return {
+            "it": "Il soggiorno massimo prenotabile è di 365 notti. Puoi indicarmi un periodo più breve?",
+            "en": "The maximum bookable stay is 365 nights. Could you choose a shorter period?",
+            "es": "La estancia máxima reservable es de 365 noches. ¿Puedes elegir un periodo más corto?",
+            "fr": "Le séjour maximum réservable est de 365 nuits. Pouvez-vous choisir une période plus courte ?",
+            "de": "Der maximal buchbare Aufenthalt beträgt 365 Nächte. Können Sie einen kürzeren Zeitraum wählen?",
+        }[code]
     if error_key == "errName":
         return {
             "it": "Per completare la prenotazione mi serve il tuo nome e cognome completo. Come ti chiami?",
@@ -571,7 +600,7 @@ async def _safe_send_text(phone: str, text: str) -> bool:
 async def _notify_hosts(message: str) -> int:
     template_name = (
         os.environ.get("WA_TEMPLATE_HOST_NOTIFY")
-        or CONFIG.get("whatsapp", {}).get("host_notify_template")
+        or (CONFIG.get("whatsapp") or {}).get("host_notify_template")
         or ""
     ).strip()
     notified = 0
@@ -862,7 +891,7 @@ async def _handle_booking_checkout(phone: str, intent: dict, lang: str, free_ran
     prev_dict = prev or {}
     checkin = (intent.get("checkin") or prev_dict.get("checkin") or "").strip()
     checkout = (intent.get("checkout") or prev_dict.get("checkout") or "").strip()
-    user_name = _clean_guest_name(intent.get("user_name") or prev_dict.get("user_name"))
+    user_name = _clean_guest_name(intent.get("user_name")) or _clean_guest_name(prev_dict.get("user_name"))
     guests = _safe_int(intent.get("guests") or prev_dict.get("guests"), 1)
 
     if not user_name:

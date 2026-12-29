@@ -149,18 +149,19 @@ class BnbApiClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
+    async def _request(self, method: str, path: str, *, retry: bool = True, **kwargs) -> httpx.Response:
         self._require_configured()
         url = f"{self._base_url}{path}"
+        max_attempts = (self._max_retries + 1) if retry else 1
         last_exc: Exception | None = None
-        for attempt in range(self._max_retries + 1):
+        for attempt in range(max_attempts):
             try:
                 resp = await self._client.request(method, url, **kwargs)
-                if resp.status_code not in _RETRYABLE_STATUS or attempt == self._max_retries:
+                if resp.status_code not in _RETRYABLE_STATUS or attempt == max_attempts - 1:
                     return resp
             except httpx.HTTPError as exc:
                 last_exc = exc
-                if attempt == self._max_retries:
+                if attempt == max_attempts - 1:
                     raise BnbApiError(f"HTTP error calling {path}: {exc}") from exc
             await asyncio.sleep(self._retry_backoff * (attempt + 1))
         raise BnbApiError(f"HTTP error calling {path}: {last_exc}") from last_exc
@@ -227,6 +228,7 @@ class BnbApiClient:
         resp = await self._request(
             "POST",
             "/api/internal/bookings",
+            retry=False,
             headers=self._internal_headers,
             json=payload,
         )

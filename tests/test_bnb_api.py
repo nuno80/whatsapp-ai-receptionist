@@ -237,3 +237,24 @@ async def test_retries_on_network_error_and_recovers(httpx_mock):
     assert blocked == []
     assert len(httpx_mock.get_requests()) == 2
     assert api._client.is_closed is True
+
+
+@pytest.mark.asyncio
+async def test_create_booking_does_not_retry_on_timeout_or_503(httpx_mock):
+    import httpx
+
+    httpx_mock.add_exception(httpx.ReadTimeout("timed out after server commit"))
+    api = BnbApiClient("https://bnb.example.com", "sec-123", max_retries=2, retry_backoff=0)
+    with pytest.raises(BnbApiError):
+        await api.create_booking(
+            checkin="2026-06-10",
+            checkout="2026-06-13",
+            guests=2,
+            name="Mario Rossi",
+            guest_phone="393331234567",
+            pay_mode="deposit",
+            locale="it",
+        )
+    await api.aclose()
+    assert len(httpx_mock.get_requests()) == 1
+

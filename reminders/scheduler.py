@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 
 from core.bnb_api import format_date_long, normalize_lang
 
@@ -93,7 +94,8 @@ async def send_reminders(config: dict, bnb_api, wa_client) -> int:
         lang = normalize_lang(booking.get("locale"))
         try:
             if template_name:
-                guest_name = (booking.get("guestName") or "").strip() or ("Ospite" if lang == "it" else "Guest")
+                raw_name = re.sub(r"\s+", " ", (booking.get("guestName") or "")).strip()[:100]
+                guest_name = raw_name or ("Ospite" if lang == "it" else "Guest")
                 checkin_date = format_date_long(booking.get("checkIn", ""), lang)
                 await wa_client.send_template(
                     phone,

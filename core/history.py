@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 import time
 from collections import defaultdict
 
@@ -15,6 +16,7 @@ REDIS_RETRY_COOLDOWN = 30.0
 
 _redis_client = None
 _redis_retry_after = 0.0
+_redis_init_lock = threading.Lock()
 
 
 def get_redis_client():
@@ -25,42 +27,49 @@ def get_redis_client():
         return None
     if _redis_client is not None:
         return _redis_client
-    now = time.monotonic()
-    if now < _redis_retry_after:
-        return None
-    try:
-        import redis
-        client = redis.from_url(
-            redis_url,
-            decode_responses=True,
-            socket_connect_timeout=REDIS_CONNECT_TIMEOUT,
-            socket_timeout=REDIS_SOCKET_TIMEOUT,
-        )
-        client.ping()
-        _redis_client = client
-        _redis_retry_after = 0.0
-    except Exception as exc:
-        logger.warning("Redis connection failed (retrying in %.0fs): %s", REDIS_RETRY_COOLDOWN, exc)
-        _redis_client = None
-        _redis_retry_after = now + REDIS_RETRY_COOLDOWN
-    return _redis_client
+    with _redis_init_lock:
+        if _redis_client is not None:
+            return _redis_client
+        now = time.monotonic()
+        if now < _redis_retry_after:
+            return None
+        try:
+            import redis
+            client = redis.from_url(
+                redis_url,
+                decode_responses=True,
+                socket_connect_timeout=REDIS_CONNECT_TIMEOUT,
+                socket_timeout=REDIS_SOCKET_TIMEOUT,
+            )
+            client.ping()
+            _redis_client = client
+            _redis_retry_after = 0.0
+        except Exception as exc:
+            logger.warning("Redis connection failed (retrying in %.0fs): %s", REDIS_RETRY_COOLDOWN, exc)
+            _redis_client = None
+            _redis_retry_after = now + REDIS_RETRY_COOLDOWN
+        return _redis_client
 
 
 class InMemoryHistory:
     def __init__(self, max_messages: int = MAX_MESSAGES):
         self._store: dict[str, list] = defaultdict(list)
         self._max = max_messages
+        self._lock = threading.Lock()
 
     def add(self, phone: str, role: str, content: str) -> None:
-        self._store[phone].append({"role": role, "content": content})
-        if len(self._store[phone]) > self._max:
-            self._store[phone] = self._store[phone][-self._max:]
+        with self._lock:
+            self._store[phone].append({"role": role, "content": content})
+            if len(self._store[phone]) > self._max:
+                self._store[phone] = self._store[phone][-self._max:]
 
     def get(self, phone: str) -> list[dict]:
-        return list(self._store[phone])
+        with self._lock:
+            return list(self._store[phone])
 
     def clear(self, phone: str) -> bool:
-        return self._store.pop(phone, None) is not None
+        with self._lock:
+            return self._store.pop(phone, None) is not None
 
 
 class RedisHistory:
