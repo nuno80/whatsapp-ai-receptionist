@@ -136,6 +136,9 @@ def test_build_system_prompt_first_turn_intro_and_no_internal_leaks():
     assert "NEVER mention 'pre-calculated'" in first
     assert "NEVER offer to recommend other hotels" in first
     assert "NEVER block a price quote to ask for the guest's name" in first
+    assert "ONE lead guest" in first
+    assert "NEVER ask for the names of all guests" in first
+    assert "exact spelling verbatim" in first
 
 
 def test_build_system_prompt_pending_preview_includes_saved_pay_mode():

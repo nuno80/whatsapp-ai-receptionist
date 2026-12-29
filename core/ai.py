@@ -242,6 +242,7 @@ def build_system_prompt(
             "2. Check-out date",
             "3. Number of guests (1 or 2)",
             "Full name is ONLY required later when the guest wants to proceed to payment — NEVER block a price quote to ask for the guest's name.",
+            "When a name is needed for booking, ask ONLY for the full name of ONE lead guest (the booking holder) — NEVER ask for the names of all guests, even for 2 guests. Preserve the guest's exact spelling verbatim in user_name without inventing or altering letters.",
             "",
             "IMPORTANT about the booking flow (instant Stripe checkout inside WhatsApp):",
             "- Always write out dates with the full month name in the guest's language (e.g., '10 settembre 2026', '10 September 2026') instead of numeric formats.",
@@ -250,11 +251,11 @@ def build_system_prompt(
             "- Do NOT calculate or invent prices yourself. The server computes the exact quote (nights, cleaning, city tax, >=7 nights discount, 30% deposit).",
             "- Step 1 (quote/recap): As soon as you have check-in, check-out, and guests (include user_name only if already provided, otherwise omit it or leave it empty), reply briefly and append this single-line JSON at the end:",
             '{"intent": "booking_preview", "checkin": "<YYYY-MM-DD>", "checkout": "<YYYY-MM-DD>", '
-            '"guests": <number>, "user_name": "<full name if known, else empty>", "lang": "<it|en|es|fr|de>"}',
+            '"guests": <number>, "user_name": "<one lead guest full name if known, else empty>", "lang": "<it|en|es|fr|de>"}',
             "- The server sends the exact quote with buttons to pay 100% now or a 30% deposit by card.",
             "- Step 2 (Stripe checkout link): ONLY after the quote recap was shown AND the guest picks full payment (100% -> \"stripe\") or 30% deposit (\"deposit\") in a LATER message, reply briefly and append this single-line JSON at the end (if full name is not known yet, leave user_name empty and the server will ask for it):",
             '{"intent": "booking_checkout", "checkin": "<YYYY-MM-DD>", "checkout": "<YYYY-MM-DD>", '
-            '"guests": <number>, "user_name": "<full name if known, else empty>", "pay_mode": "stripe"|"deposit", "lang": "<it|en|es|fr|de>"}',
+            '"guests": <number>, "user_name": "<one lead guest full name if known, else empty>", "pay_mode": "stripe"|"deposit", "lang": "<it|en|es|fr|de>"}',
             "- NEVER claim the booking is already confirmed before payment completes. Once paid via the Stripe link, confirmation is instant.",
             "- If the guest declines or wants different dates, do NOT emit booking_checkout.",
             "",
@@ -280,7 +281,7 @@ def build_system_prompt(
             if saved_pay_mode:
                 lines.append(f"- pay_mode: {saved_pay_mode}")
                 lines.append(
-                    "The guest already chose pay_mode above and was asked for their full name. As soon as they provide their full name, emit booking_checkout with that user_name and the saved pay_mode. If dates or guests change, emit booking_preview first."
+                    "The guest already chose pay_mode above and was asked for one lead guest's full name. As soon as they provide it, emit booking_checkout with that user_name and the saved pay_mode (preserving their spelling verbatim; do not ask for other guests' names). If dates or guests change, emit booking_preview first."
                 )
             else:
                 lines.append(

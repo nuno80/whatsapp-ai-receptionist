@@ -486,11 +486,11 @@ def _format_quote_error(error_key: str, lang: str, min_nights: int | None = None
         }[code]
     if error_key == "errName":
         return {
-            "it": "Per completare la prenotazione mi serve il tuo nome e cognome completo. Come ti chiami?",
-            "en": "To complete the booking I need your full name. What is your full name?",
-            "es": "Para completar la reserva necesito tu nombre y apellido completos. ¿Cómo te llamas?",
-            "fr": "Pour finaliser la réservation, j'ai besoin de votre nom complet. Comment vous appelez-vous ?",
-            "de": "Um die Buchung abzuschließen, benötige ich Ihren vollständigen Namen. Wie heißen Sie?",
+            "it": "Per completare la prenotazione mi serve nome e cognome dell'intestatario (basta una sola persona). Come ti chiami?",
+            "en": "To complete the booking I need the full name of one lead guest (booking holder). What is your full name?",
+            "es": "Para completar la reserva necesito el nombre y apellido del titular de la reserva (basta con una persona). ¿Cómo te llamas?",
+            "fr": "Pour finaliser la réservation, j'ai besoin du nom complet du titulaire de la réservation (une seule personne suffit). Comment vous appelez-vous ?",
+            "de": "Um die Buchung abzuschließen, benötige ich den vollständigen Namen einer Hauptperson (Buchungsinhaber). Wie heißen Sie?",
         }[code]
     return {
         "it": "Si è verificato un problema nel calcolare il preventivo. Puoi riprovare tra poco?",
