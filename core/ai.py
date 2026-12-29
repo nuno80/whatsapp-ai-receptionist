@@ -25,7 +25,7 @@ def _anthropic_default_model() -> str:
 def _nvidia_default_model() -> str:
     base = os.environ.get("LLM_BASE_URL", "")
     if "groq.com" in base:
-        return os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+        return os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
     return os.environ.get("LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
 
 
